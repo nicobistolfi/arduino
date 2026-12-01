@@ -132,10 +132,10 @@ The relay is closed only in `SHOW`. Entering any other state opens it, and so do
 | `AUDIO_LAG_MS` | `audio_lag_ms` | 40 | Delay from sending `play` to sound coming out of the Mac. The cue is sent this much early. |
 | `COOLDOWN_MS` | `cooldown_ms` | 5000 | Motion ignored after a show |
 | `AUDIO_VOLUME` | `volume` | 30 | DFPlayer volume, 0–30. The only key that can change during a show. |
-| `KICK_MS` | (none) | 5000 | During the show, the button is held this long before each re-press |
-| `KICK_GAP_MS` | (none) | 100 | How long the button is let go between presses |
+| `KICK_MS` | `kick_ms` | 5000 | During the show, the button is held this long before each re-press (500-60000) |
+| `KICK_GAP_MS` | `kick_gap_ms` | 100 | How long the button is let go between presses (20-2000) |
 
-`KICK_MS` and `KICK_GAP_MS` are set in the sketch only. Change them and re-upload. The re-press cycle is timed from the moment the legs start, so it doesn't drift, and the last press is simply cut off when the show ends.
+`kick_ms` and `kick_gap_ms` can be changed over MQTT like the other timings (not during a show), for example `{"kick_ms":3000,"kick_gap_ms":250}`; the constants in the sketch are the defaults. The re-press cycle is timed from the moment the legs start, so it doesn't drift, and the last press is simply cut off when the show ends.
 
 **Tuning the sync:** if the sound starts noticeably *after* the legs, raise `audio_lag_ms`; if it starts *before*, lower it. 40 ms was measured with the MacBook's built-in speakers: about 10 ms for MQTT and 4–45 ms for the player to start. **Bluetooth speakers or headphones add roughly 150–250 ms**, so use about 250 with them.
 

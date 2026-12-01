@@ -6,6 +6,10 @@
 namespace audio {
 namespace {
 
+// This module's serial clock runs ~10% slow: the `d` baud sweep got clean replies only at 8400 and 8800
+// baud (and nothing usable at 9600), so it is set to the middle of that window. A normal DFPlayer uses 9600.
+const unsigned long DF_BAUD          = 8600;
+
 const unsigned long BOOT_WAIT_MS     = 1500;  // DFPlayer needs ~1-2 s after power-up before it answers
 const unsigned long RETRY_MS         = 3000;  // if not found, look for it again this often (e.g. after a wiring fix)
 const unsigned long SETTLE_MS        = 100;   // after playTrack(), BUSY isn't trusted for this long
@@ -82,12 +86,64 @@ void begin(int rxPin, int txPin, int busyPin, uint8_t volume) {
   busy = busyPin;
   wantedVolume = volume > 30 ? 30 : volume;
   pinMode(busy, INPUT_PULLUP);  // reads HIGH (idle) if nothing is connected
-  dfSerial.begin(9600, SERIAL_8N1, rxPin, txPin);
+  dfSerial.begin(DF_BAUD, SERIAL_8N1, rxPin, txPin);
   xTaskCreate(initTask, "dfplayer-init", 4096, nullptr, 1, nullptr);
 }
 
 bool ready() {
   return status == READY;
+}
+
+// Raw check of the serial link, bypassing the library. Meant for a player that isn't found.
+// Sends two raw frames and logs every byte that arrives after each:
+//   1. "query volume": a normal DFPlayer answers 7E FF 06 43 ... EF
+//   2. "reset" (then waits 2 s): a normal DFPlayer announces its SD card, 7E FF 06 3F ... EF
+//   - nothing: the player doesn't answer, or its TX doesn't reach the RX pin (power, wires, dead chip)
+//   - our own frame echoed back: TX is jumpered to RX (loopback test: the ESP32 side works)
+void diagnoseSend(const char* name, const uint8_t* frame, unsigned long waitMs) {
+  while (dfSerial.available()) dfSerial.read();  // drop old bytes
+  dfSerial.write(frame, 10);
+  dfSerial.flush();
+  unsigned long start = millis();
+  uint8_t got[48];
+  size_t n = 0;
+  while (millis() - start < waitMs) {
+    while (dfSerial.available() && n < sizeof(got)) got[n++] = dfSerial.read();
+    delay(1);
+  }
+  if (n == 0) {
+    logf("diagnose [%s]: NOTHING back", name);
+    return;
+  }
+  char hex[3 * sizeof(got) + 1];
+  for (size_t i = 0; i < n; i++) snprintf(hex + 3 * i, 4, "%02X ", got[i]);
+  logf("diagnose [%s]: %u bytes: %s", name, (unsigned)n, hex);
+  if (n == 10 && memcmp(got, frame, 10) == 0) logf("diagnose [%s]: our own frame echoed back (TX looped to RX)", name);
+  else if (n >= 4 && got[0] == 0x7E && got[n - 1] == 0xEF) logf("diagnose [%s]: well-formed DFPlayer frame", name);
+  else logf("diagnose [%s]: NOT a standard 7E..EF frame", name);
+}
+
+void diagnose() {
+  if (ready()) {
+    logf("diagnose: the player is already working");
+    return;
+  }
+  static const uint8_t queryVolume[10] = {0x7E, 0xFF, 0x06, 0x43, 0x00, 0x00, 0x00, 0xFE, 0xB8, 0xEF};
+  static const uint8_t reset[10]       = {0x7E, 0xFF, 0x06, 0x0C, 0x00, 0x00, 0x00, 0xFE, 0xEF, 0xEF};
+  diagnoseSend("query volume", queryVolume, 600);
+  diagnoseSend("reset", reset, 2000);
+
+  // Some clone chips run their serial clock several percent off. Retry the query at other speeds: a clean
+  // 7E..EF reply at one of them means the module's clock is off, and the sketch can use that speed.
+  static const unsigned long bauds[] = {8000, 8400, 8800, 9200, 10000, 10400, 10800, 11200};
+  for (unsigned long baud : bauds) {
+    dfSerial.updateBaudRate(baud);
+    char label[24];
+    snprintf(label, sizeof(label), "query @%lu", baud);
+    diagnoseSend(label, queryVolume, 400);
+  }
+  dfSerial.updateBaudRate(DF_BAUD);
+  logf("diagnose: done (back at %lu)", DF_BAUD);
 }
 
 const char* statusText() {
