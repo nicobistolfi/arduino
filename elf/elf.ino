@@ -1,7 +1,7 @@
 // Elf: motion-triggered light + kicking elf + sound show on an ESP32, with MQTT telemetry and commands.
 //
 // When the HC-SR501 PIR sensor detects motion, one show runs on a single clock:
-//   t = 0                     light (PN2222 on GPIO26) starts fading up over LEAD_MS
+//   t = 0                     spotlight (IRLB8721 MOSFET on GPIO26) turns on (or fades up if LIGHT_FADE)
 //   t = LEAD_MS - AUDIO_LAG   "play" is published on elf/audio, so the Mac's sound starts at LEAD_MS
 //   t = LEAD_MS               relay (GPIO25) closes and holds the elf's button: legs start kicking.
 //                             The toy stops on its own after one routine even with the button held,
@@ -38,7 +38,8 @@
 
 // ---- Pins ----
 const int PIR_PIN   = 27;  // HC-SR501 OUT (jumper on H, time knob at minimum)
-const int LIGHT_PIN = 26;  // PWM -> 1k -> PN2222 base; HIGH = LEDs on
+const int LIGHT_PIN = 26;  // -> 1k -> PN2222 base (10k to GND); collector -> IRLB8721 gate, 1k pullup to VIN 5V
+const bool LIGHT_INVERTED = true;  // PN2222 level shifter inverts: pin LOW = gate at 5V = spotlight on
 const int ELF_PIN   = 25;  // -> PN2222 -> 5V relay across the elf's "try me" button; HIGH = pressed.
                            // (D7 on the UNO version. Never use GPIO6-11 on the ESP32: they run the flash chip.)
 const int DFPLAYER_RX_PIN   = 16;  // ESP32 UART2 RX <- DFPlayer TX
@@ -55,6 +56,7 @@ const SequenceTrack SEQUENCE_TRACKS[] = {
   { "motion", 1 },  // 0001.mp3, elf intro
   { "manual", 1 },  // 0001.mp3, elf intro
   { "test",   1 },  // 0001.mp3, elf intro
+  { "preview", 1 }, // serial p: same track, cut after PREVIEW_MS
 };
 
 #ifndef LED_BUILTIN
@@ -64,7 +66,8 @@ const SequenceTrack SEQUENCE_TRACKS[] = {
 // ---- Timings (ms) ----
 const unsigned long WARMUP_MS    = 60000;  // PIR settle time after power-on
 // Defaults below can be changed at runtime with elf/config/set.
-const unsigned long LEAD_MS      = 700;    // light turns on (fading up) this long before the legs and sound start
+const unsigned long LEAD_MS      = 500;    // light turns on this long before the legs and sound start
+const bool LIGHT_FADE = false;             // false = spotlight snaps on at t=0 (its built-in driver doesn't dim well with PWM)
 const unsigned long SHOW_MS      = 14340;  // legs + sound duration = length of 001.mp3; light off at the end
 const unsigned long AUDIO_LAG_MS = 40;     // MQTT + Mac player delay: "play" is sent this much early
 const unsigned long COOLDOWN_MS  = 5000;   // ignore motion this long after the show ends
@@ -97,7 +100,9 @@ uint16_t showTrack = 0;            // DFPlayer track playing for this show (0 = 
 bool trackTimesShow = false;       // the show ends when showTrack ends (BUSY), not after showMs
 const char* showReason = "";       // "motion" or "manual"
 int lastPir = LOW;
-bool armed = false;                // PIR warm-up finished
+bool pirNeedsLow = false;          // after a show, PIR must read LOW once before the next motion counts
+const unsigned long PREVIEW_MS = 5000;   // length of the serial "p" test: light, legs and sound, then it stops
+bool armed = false;               // PIR warm-up finished
 bool autoMode = true;              // false = motion does not start shows (elf/mode/set OFF)
 int brightness = 0;                // current PWM level, 0..255
 bool elfPressed = false;           // relay currently closed
@@ -108,6 +113,8 @@ unsigned long leadMs     = LEAD_MS;
 unsigned long showMs     = SHOW_MS;
 unsigned long audioLagMs = AUDIO_LAG_MS;
 unsigned long cooldownMs = COOLDOWN_MS;
+unsigned long kickMs     = KICK_MS;      // button held this long per press (config kick_ms)
+unsigned long kickGapMs  = KICK_GAP_MS;  // ...then released this long (config kick_gap_ms)
 uint8_t audioVolume      = AUDIO_VOLUME;
 
 // MQTT client and the hand-off between its background task and loop().
@@ -159,9 +166,10 @@ void cueAudio(const char* command) {
 }
 
 void publishConfig() {
-  char json[160];
-  snprintf(json, sizeof(json), "{\"lead_ms\":%lu,\"show_ms\":%lu,\"audio_lag_ms\":%lu,\"cooldown_ms\":%lu,\"volume\":%u}",
-           leadMs, showMs, audioLagMs, cooldownMs, audioVolume);
+  char json[224];
+  snprintf(json, sizeof(json),
+           "{\"lead_ms\":%lu,\"show_ms\":%lu,\"audio_lag_ms\":%lu,\"cooldown_ms\":%lu,\"kick_ms\":%lu,\"kick_gap_ms\":%lu,\"volume\":%u}",
+           leadMs, showMs, audioLagMs, cooldownMs, kickMs, kickGapMs, audioVolume);
   publish(TOPIC("config"), json, true);
 }
 
@@ -201,9 +209,22 @@ void enterState(State next) {
   publish(TOPIC("state"), STATE_NAMES[next], true);
 }
 
+// Full on and off drive the pin as plain GPIO: analogWrite(255) is still ~99.6% PWM, which the
+// spotlight's built-in AC/DC driver doesn't like (it runs dimmer). PWM is used only for in-between levels.
+bool lightPwm = true;  // true forces the first call to set the pin up as plain GPIO
 void setBrightness(int level) {
+  level = constrain(level, 0, 255);
+  if (level == 0 || level == 255) {
+    if (lightPwm || level != brightness) {
+      pinMode(LIGHT_PIN, OUTPUT);  // detaches the PWM channel
+      digitalWrite(LIGHT_PIN, (level != 0) != LIGHT_INVERTED ? HIGH : LOW);
+      lightPwm = false;
+    }
+  } else {
+    analogWrite(LIGHT_PIN, LIGHT_INVERTED ? 255 - level : level);
+    lightPwm = true;
+  }
   brightness = level;
-  analogWrite(LIGHT_PIN, level);
 }
 
 void pressElf(const char* reason, bool timed);
@@ -226,6 +247,7 @@ void startShowAudio() {
 
 // t = 0: the light starts turning on. Everything else in the show is timed from here.
 void startShow(const char* reason) {
+  pirNeedsLow = true;
   showT0 = millis();
   audioCued = false;
   showReason = reason;
@@ -274,8 +296,8 @@ void pressElf(const char* reason, bool timed) {
 // During the show: hold the button for KICK_MS, let go for KICK_GAP_MS, press again, and so on.
 // The cycle is timed from the moment the legs started (showT0 + leadMs), so it never drifts.
 void updateKickCycle(unsigned long sinceKickStart) {
-  unsigned long cycle = sinceKickStart / (KICK_MS + KICK_GAP_MS);
-  bool hold = sinceKickStart % (KICK_MS + KICK_GAP_MS) < KICK_MS;
+  unsigned long cycle = sinceKickStart / (kickMs + kickGapMs);
+  bool hold = sinceKickStart % (kickMs + kickGapMs) < kickMs;
   if (hold && !elfPressed) {
     digitalWrite(ELF_PIN, HIGH);
     elfPressed = true;
@@ -310,6 +332,9 @@ void handleModeCommand(const char* payload);
 // Serial test commands (type the letter, then Enter):
 //   k  fires one short elf press without the PIR
 //   r  turns the motion sensor on/off: same as elf/mode/set AUTO / OFF (a running show isn't stopped)
+//   p  5 s test:  light on, elf kicking and the track playing, then all stop (no PIR needed)
+//   d  DFPlayer serial diagnostic: sends one query and prints what comes back (also: jumper GPIO17 to GPIO16 for a loopback test)
+//   a  prints whether the DFPlayer was found
 //   t  starts a full show now, without the PIR (sequence "test"), like elf/light/set ON
 void handleSerialInput() {
   while (Serial.available() > 0) {
@@ -323,6 +348,16 @@ void handleSerialInput() {
     } else if (c == 'r' || c == 'R') {
       handleModeCommand(autoMode ? "OFF" : "AUTO");
       logLine(autoMode ? "motion sensor ON: motion starts shows" : "motion sensor OFF: motion is ignored");
+    } else if (c == 'p' || c == 'P') {
+      if (showRunning()) {
+        logLine("p ignored: a show is already running");
+      } else {
+        startShow("preview");  // light + legs + sound for PREVIEW_MS (see the SHOW state)
+      }
+    } else if (c == 'd' || c == 'D') {
+      audio::diagnose();
+    } else if (c == 'a' || c == 'A') {
+      logLine(audio::statusText());
     } else if (c == 't' || c == 'T') {
       if (showRunning()) {
         logLine("t ignored: a show is already running");
@@ -443,21 +478,25 @@ void handleModeCommand(const char* payload) {
 // in progress can never fall out of sync with its sound.
 void handleConfigCommand(const char* payload) {
   long lead = leadMs, show = showMs, lag = audioLagMs, cool = cooldownMs, vol = audioVolume;
+  long kick = kickMs, gap = kickGapMs;
   int foundLead = jsonInt(payload, "lead_ms", lead);
   int foundShow = jsonInt(payload, "show_ms", show);
   int foundLag  = jsonInt(payload, "audio_lag_ms", lag);
   int foundCool = jsonInt(payload, "cooldown_ms", cool);
+  int foundKick = jsonInt(payload, "kick_ms", kick);
+  int foundGap  = jsonInt(payload, "kick_gap_ms", gap);
   int foundVol  = jsonInt(payload, "volume", vol);
-  bool timing = foundLead + foundShow + foundLag + foundCool > 0;
+  bool timing = foundLead + foundShow + foundLag + foundCool + foundKick + foundGap > 0;
 
   if (payload[0] != '{' || foundLead < 0 || foundShow < 0 || foundLag < 0 || foundCool < 0 ||
-      foundVol < 0 || (!timing && foundVol == 0)) {
-    logLine("ignored: config/set expects JSON like {\"lead_ms\":700,\"show_ms\":14340,\"audio_lag_ms\":40,\"cooldown_ms\":5000,\"volume\":25}");
+      foundKick < 0 || foundGap < 0 || foundVol < 0 || (!timing && foundVol == 0)) {
+    logLine("ignored: config/set expects JSON like {\"lead_ms\":500,\"show_ms\":14340,\"audio_lag_ms\":40,\"cooldown_ms\":5000,\"volume\":25}");
     return;
   }
   if (lead > MAX_LEAD_MS || show < MIN_SHOW_MS || show > MAX_SHOW_MS ||
-      lag > lead || cool > MAX_COOLDOWN_MS || vol > 30) {
-    logLine("ignored: config out of range (lead_ms 0-5000, show_ms 1000-600000, audio_lag_ms 0-lead_ms, cooldown_ms 0-600000, volume 0-30)");
+      lag > lead || cool > MAX_COOLDOWN_MS || vol > 30 ||
+      kick < 500 || kick > 60000 || gap < 20 || gap > 2000) {
+    logLine("ignored: config out of range (lead_ms 0-5000, show_ms 1000-600000, audio_lag_ms 0-lead_ms, cooldown_ms 0-600000, kick_ms 500-60000, kick_gap_ms 20-2000, volume 0-30)");
     return;
   }
 
@@ -476,9 +515,11 @@ void handleConfigCommand(const char* payload) {
       showMs = show;
       audioLagMs = lag;
       cooldownMs = cool;
+      kickMs = kick;
+      kickGapMs = gap;
       printTimestamp();
-      Serial.printf("config -> lead_ms=%lu show_ms=%lu audio_lag_ms=%lu cooldown_ms=%lu\n",
-                    leadMs, showMs, audioLagMs, cooldownMs);
+      Serial.printf("config -> lead_ms=%lu show_ms=%lu audio_lag_ms=%lu cooldown_ms=%lu kick_ms=%lu kick_gap_ms=%lu\n",
+                    leadMs, showMs, audioLagMs, cooldownMs, kickMs, kickGapMs);
     }
   }
   publishConfig();
@@ -567,9 +608,11 @@ void checkNetwork() {
 // ---------------------------------------------------------------- main
 
 void setup() {
+  pinMode(LIGHT_PIN, OUTPUT);
+  digitalWrite(LIGHT_PIN, LIGHT_INVERTED ? HIGH : LOW);  // first thing: spotlight off
   pinMode(ELF_PIN, OUTPUT);
   digitalWrite(ELF_PIN, LOW);  // first thing: relay open at boot and through warm-up
-  pinMode(PIR_PIN, INPUT);
+  pinMode(PIR_PIN, INPUT_PULLDOWN);  // an unconnected or broken-wire PIR reads LOW instead of floating and toggling
   pinMode(LIGHT_PIN, OUTPUT);
   pinMode(LED_BUILTIN, OUTPUT);
   setBrightness(0);
@@ -612,14 +655,18 @@ void loop() {
   switch (state) {
     case WARMUP:
       if (now >= WARMUP_MS) {
-        if (!armed) logLine("ARMED");
+        if (!armed) {
+          logLine("ARMED");
+          logLine(audio::statusText());  // repeated here: the boot-time line is easy to miss
+        }
         armed = true;
         enterState(IDLE);
       }
       break;
 
     case IDLE:
-      if (autoMode && pir == HIGH) {
+      if (pir == LOW) pirNeedsLow = false;
+      if (autoMode && pir == HIGH && !pirNeedsLow) {
         logLine("MOTION");
         startShow("motion");
       }
@@ -637,7 +684,7 @@ void loop() {
         enterState(SHOW);
         pressElf(showReason, false);  // legs start: held (with a short re-press every KICK_MS) until the show ends
       } else {
-        setBrightness((int)(255UL * t / leadMs));  // leadMs > 0 here, since t < leadMs
+        setBrightness(LIGHT_FADE ? (int)(255UL * t / leadMs) : 255);  // leadMs > 0 here, since t < leadMs
       }
       break;
     }
@@ -645,6 +692,11 @@ void loop() {
     case SHOW: {
       // Legs kicking + sound playing. Motion is ignored until the cooldown is over.
       unsigned long t = now - showT0;
+      if (strcmp(showReason, "preview") == 0 && t >= leadMs + PREVIEW_MS) {
+        logLine("preview over");  // serial p: light, legs and sound all stop after PREVIEW_MS
+        endShow(false);
+        break;
+      }
       if (trackTimesShow) {
         // DFPlayer track: the show lasts as long as the track plays (BUSY LOW).
         if (audio::trackStarted()) {
