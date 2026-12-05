@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Runs on santa (Raspberry Pi) and drives mpv on the projector.
 
-Plays loop-30s.mp4 on repeat. Each line on stdin (an elf/audio "stop" MQTT message, fed by
-projector-santa.sh) switches to a random santa video: the loop fades out (150 ms), the santa
+Plays loop-30s.mp4 on repeat. Each elf/audio "stop" MQTT message switches to a random santa video: the loop fades out (150 ms), the santa
 video fades in (150 ms), and at its end it fades out again and the loop fades in from black.
 Fades are done by stepping mpv's brightness (and volume) over its IPC socket.
 
 Usage: projector-santa.py [--now] video.mp4 [video2.mp4 ...]   (the loop is loop-30s.mp4 next to this file)
-Click the screen while the loop plays (or press Esc) to quit (exit 0). Exits 2 if stdin closes
-(the MQTT listener died), 1 on errors. Triggers during a santa video or a transition are ignored.
+Click the screen while the loop plays (or press Esc) to quit (exit 0). Exits 1 on errors. Triggers during a santa video or a transition are ignored.
 """
-import json, os, random, socket, subprocess, sys, tempfile, threading, time
+import json, os, random, signal, socket, subprocess, sys, tempfile, threading, time
+import paho.mqtt.client as mqtt
+from playback_mqtt import PlaybackMqtt
 
 OUT, IN = 0.15, 0.15      # loop fades out / santa fades in at the start of a santa video
 SANTA_OUT = 0.15          # santa fades out at its end
@@ -48,18 +48,25 @@ else:
     sys.exit("mpv did not start")
 sock = socket.socket(socket.AF_UNIX); sock.connect(sock_path)
 
-lock = threading.Lock()            # state
+lock = threading.RLock()            # state
 state = "loop-start"               # loop | santa | busy
 file_loaded = threading.Event()    # playback of the newest file has (re)started
 ended = threading.Event()
 fading_out = threading.Event()
 req = [0]
+send_lock = threading.RLock()
+playback = None
+closing = threading.Event()
 
 def send(*command):
-    req[0] += 1
-    sock.sendall((json.dumps({"command": list(command), "request_id": req[0]}) + "\n").encode())
+    with send_lock:
+        req[0] += 1
+        sock.sendall((json.dumps({"command": list(command), "request_id": req[0]}) + "\n").encode())
 
 def shutdown(code):
+    if closing.is_set(): return
+    closing.set()
+    if playback is not None: playback.close()
     try: send("quit")
     except OSError: pass
     time.sleep(0.2); mpv.terminate()
@@ -82,7 +89,9 @@ def reader():
                 if state == "santa" and left is not None and left <= SANTA_OUT and not fading_out.is_set():
                     fading_out.set()
                     threading.Thread(target=fade, args=(0, -100, max(left, 0.05)), daemon=True).start()
-            elif name == "end-file" and ev.get("reason") in ("eof", "error"): ended.set()
+            elif name == "end-file":
+                if ev.get("reason") == "error": shutdown(1)
+                elif ev.get("reason") == "eof": ended.set()
             elif name == "client-message":
                 a = ev.get("args", [])
                 if a == ["quit"] or (a == ["click"] and state == "loop"):
@@ -102,23 +111,30 @@ def load(path, repeat=False):
     file_loaded.clear(); ended.clear()
     send("set_property", "loop-file", "inf" if repeat else "no")
     send("loadfile", path, "replace")
-    file_loaded.wait(10)
+    if not file_loaded.wait(10):
+        raise RuntimeError("mpv did not start playback")
 
 def start_loop(secs):
     global state
     state = "busy"
     load(loop, repeat=True)
     fade(-100, 0, secs)
-    state = "loop"
+    with lock:
+        state = "loop"
+        playback.publish_state("idle")
     log("loop playing")
 
 last = None
-def play_santa():
-    global state, last
+def trigger():
+    global state
     with lock:
-        if state != "loop":
+        if not playback.accept():
             log("trigger ignored, busy"); return
         state = "busy"
+    threading.Thread(target=play_santa, daemon=True).start()
+
+def play_santa():
+    global state, last
     choices = [v for v in videos if v != last] or videos
     last = random.choice(choices)
     name = os.path.basename(last)
@@ -133,13 +149,31 @@ def play_santa():
     log(f"finished {name}")
     start_loop(LOOP_IN)
 
-threading.Thread(target=reader, daemon=True).start()
-send("observe_property", 1, "time-remaining")
-start_loop(LOOP_IN)
-log(f"ready, {len(videos)} video(s)")
-if play_now: threading.Thread(target=play_santa, daemon=True).start()
+# A crash in any playback worker invalidates readiness and terminates the MQTT session.
+def worker_failed(args):
+    log(f"player failed: {args.exc_value}")
+    shutdown(1)
 
-for line in sys.stdin:
-    threading.Thread(target=play_santa, daemon=True).start()
-log("stdin closed")
-shutdown(2)
+threading.excepthook = worker_failed
+# Do not join MQTT from a signal handler while the interrupted thread holds a lock.
+def stop_signal(*_):
+    threading.Thread(target=shutdown, args=(0,), daemon=True).start()
+
+signal.signal(signal.SIGTERM, stop_signal)
+signal.signal(signal.SIGINT, stop_signal)
+client = mqtt.Client(client_id="elf-projector-santa")
+if os.getenv("MQTT_USER"):
+    client.username_pw_set(os.environ["MQTT_USER"], os.getenv("MQTT_PASSWORD", ""))
+playback = PlaybackMqtt(client, trigger)
+client.connect_async(os.environ["MQTT_HOST"], int(os.getenv("MQTT_PORT", "1883")), keepalive=15)
+client.loop_start()
+try:
+    threading.Thread(target=reader, daemon=True).start()
+    send("observe_property", 1, "time-remaining")
+    start_loop(LOOP_IN)
+    log(f"ready, {len(videos)} video(s)")
+    if play_now: trigger()
+    while True:
+        time.sleep(1)
+except BaseException:
+    shutdown(1)

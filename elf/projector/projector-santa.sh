@@ -16,7 +16,7 @@
 #
 # Usage:  ./projector-santa.sh        (Ctrl+C to stop)
 #         ./projector-santa.sh --now  (also play a video right away, to test)
-# Needs:  sudo apt install mosquitto-clients mpv python3
+# Needs:  sudo apt install mpv python3 python3-paho-mqtt
 # Over SSH it attaches itself to the desktop session on the Pi's screen (labwc/Wayland).
 # Videos are scaled to cover the whole screen, centered (cropped if the aspect ratio differs).
 
@@ -32,7 +32,7 @@ log() { echo "[$(date '+%H:%M:%S')] $*"; }
 str_define() { sed -nE "s/^#define[[:space:]]+$1[[:space:]]+\"([^\"]*)\".*/\1/p" "$secrets" | head -n1; }
 num_define() { sed -nE "s/^#define[[:space:]]+$1[[:space:]]+([0-9]+).*/\1/p" "$secrets" | head -n1; }
 
-command -v mosquitto_sub >/dev/null || { echo "mosquitto_sub not found: sudo apt install mosquitto-clients" >&2; exit 1; }
+python3 -c "import paho.mqtt.client" || { echo "Install python3-paho-mqtt" >&2; exit 1; }
 command -v mpv >/dev/null || { echo "mpv not found: sudo apt install mpv" >&2; exit 1; }
 [[ -f "$secrets" ]] || { echo "Missing $secrets (copy secrets.example.h and fill it in)" >&2; exit 1; }
 
@@ -52,46 +52,8 @@ user="${MQTT_USER:-$(str_define MQTT_USER)}"
 pass="${MQTT_PASSWORD:-$(str_define MQTT_PASSWORD)}"
 [[ -n "$host" ]] || { echo "MQTT_HOST not set in $secrets" >&2; exit 1; }
 
-# Keep the login out of the process list: pass it through a private options file.
-optdir="$(mktemp -d "${TMPDIR:-/tmp}/elf-projector.XXXXXX")"
-chmod 700 "$optdir"
-: > "$optdir/mosquitto_sub"; chmod 600 "$optdir/mosquitto_sub"
-[[ -z "$user" ]] || printf -- '-u %s\n-P %s\n' "$user" "$pass" > "$optdir/mosquitto_sub"
-
-sub_pid=""
-cleanup() {
-  trap - EXIT
-  [[ -z "$sub_pid" ]] || kill "$sub_pid" 2>/dev/null || true
-  pkill -P $$ 2>/dev/null || true; rm -rf "$optdir"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# At boot Wi-Fi may come up after the desktop does: wait (up to 2 min) for the broker.
-for _ in $(seq 60); do
-  timeout 2 bash -c "exec 3<>/dev/tcp/$host/${port:-1883}" 2>/dev/null && break
-  sleep 2
-done
-
-log "Listening on $host:${port:-1883}, topic $topic for \"$trigger_payload\", ${#videos[@]} video(s)"
-# The player exits 0 when the screen is clicked (stop for good) and 2 if the MQTT listener
-# died (retry); anything else is an error.
-while true; do
-  # The listener writes into a FIFO the player reads, so we know its pid and can always kill it
-  # (a leftover listener would keep the launcher's lock held).
-  rm -f "$optdir/trigger"; mkfifo "$optdir/trigger"
-  # Only the trigger payload ("stop") reaches the FIFO: the elf/audio topic also carries "play".
-  # Process substitution keeps $! as mosquitto_sub's own pid, so it can always be killed.
-  XDG_CONFIG_HOME="$optdir" mosquitto_sub -h "$host" -p "${port:-1883}" -t "$topic" -q 1 -R \
-    -i "elf-projector-santa-$$" -F '%p\n' \
-    > >(grep --line-buffered -x -- "$trigger_payload" > "$optdir/trigger") &
-  sub_pid=$!
-  set +e
-  python3 "$dir/projector-santa.py" "$@" "${videos[@]}" < "$optdir/trigger"
-  rc=$?; set -e
-  kill "$sub_pid" 2>/dev/null || true; wait "$sub_pid" 2>/dev/null || true; sub_pid=""
-  [[ $rc -eq 2 ]] || exit "$rc"
-  log "Not connected to the broker, retrying in 5 s"
-  sleep 5
-done
+# Credentials stay out of command-line arguments. The player owns MQTT and its Last Will.
+export MQTT_HOST="$host" MQTT_PORT="${port:-1883}" MQTT_USER="$user" MQTT_PASSWORD="$pass"
+export TOPIC="$topic" TRIGGER_PAYLOAD="$trigger_payload"
+log "Starting player on $host:${port:-1883}, ${#videos[@]} video(s)"
+exec python3 "$dir/projector-santa.py" "$@" "${videos[@]}"

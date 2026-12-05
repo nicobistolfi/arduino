@@ -34,7 +34,7 @@ brew install --cask raspberry-pi-imager
    - OS: **Raspberry Pi OS (64-bit)** (the full desktop image, not Lite)
    - Storage: the SD card (check the size before writing)
 3. Click Next, then **Edit Settings**:
-   - Hostname: `santa` (reachable as `santa.local`)
+   - Hostname: choose a name for your Pi
    - Username / password: `TODO`
    - Wi-Fi SSID / password / country: `TODO`
    - Services: enable SSH
@@ -44,9 +44,9 @@ brew install --cask raspberry-pi-imager
 
 1. Put the card in the Pi, connect Ethernet/monitor if used, plug in power.
 2. Wait 1-2 minutes for the first boot to finish.
-3. Connect:
+3. Set `SANTA_SSH_USER` to the login you configured and `SANTA_SSH_HOST` to the Pi’s hostname or address, then connect:
    ```sh
-   ssh <user>@santa.local
+   ssh -l "$SANTA_SSH_USER" "$SANTA_SSH_HOST"
    ```
    Or use the desktop directly with a monitor and keyboard attached.
 
@@ -96,4 +96,4 @@ apt list --installed > packages.txt
 ## Log
 
 - 2026-11-10: Started. Card not yet detected by the Mac (built-in reader showed no card).
-- 2026-11-12: Card detected as `/dev/disk4` (15.6 GB SDHC, no partition table, "not readable" dialog from macOS is expected). Raspberry Pi Imager installed. Decisions: desktop OS, hostname `santa`.
+- 2026-11-12: Card detected as `/dev/disk4` (15.6 GB SDHC, no partition table, "not readable" dialog from macOS is expected). Raspberry Pi Imager installed. Selected the desktop OS.

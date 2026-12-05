@@ -1,6 +1,6 @@
 # elf
 
-A motion-triggered show. When the HC-SR501 PIR sensor detects motion, a 12V LED spotlight (switched by an IRLB8721 MOSFET on GPIO26) turns on. 0.5 seconds later, an elf animatronic starts kicking and the DFPlayer Mini starts playing the show track through its speaker. When the sound ends, the legs stop and the light goes off at the same moment. Then motion is ignored for a 5-second cooldown. Every step prints to the serial monitor at 115200 baud with a timestamp.
+A motion-triggered show. When the HC-SR501 PIR sensor detects motion, a 12V LED spotlight (switched by an IRLB8721 MOSFET on GPIO26) turns on. 0.5 seconds later, an elf animatronic starts kicking and the DFPlayer Mini starts playing the show track through its speaker. When the sound ends, the legs stop and the light goes off at the same moment. Then motion is ignored until the 5-second cooldown has elapsed, the projector confirms its idle loop is ready, and the PIR reads low before fresh motion. Every step prints to the serial monitor at 115200 baud with a timestamp.
 
 Runs on **two ESP32 Dev Modules** (30-pin, CP2102 USB) linked by ESP-NOW: this **main board** (initiator: PIR, spotlight, sound, MQTT, the show clock) and the **legs board** in [`../elf-legs`](../elf-legs/README.md) (responder: the relay that makes the elf kick). See [Two-board setup](#two-board-setup). It was first built on an ELEGOO UNO R3.
 
@@ -114,7 +114,7 @@ Volume defaults to `AUDIO_VOLUME` (30, the maximum; range 0–30; set the loudne
 | State | What happens | Next |
 |---|---|---|
 | `WARMUP` | 60 s for the PIR to settle. Light off, relay open. | Prints `ARMED`, goes to `IDLE` |
-| `IDLE` | Waits for the PIR to go HIGH (when mode is `AUTO`). | Prints `MOTION`, goes to `LEAD_IN` |
+| `IDLE` | Waits for confirmed projector readiness and a low then high PIR reading (when mode is `AUTO`). | Prints `MOTION`, goes to `LEAD_IN` |
 | `LEAD_IN` | Light fades up over `LEAD_MS`. Sends the sound cue `AUDIO_LAG_MS` before the end. | `SHOW` |
 | `SHOW` | Light full, elf's button held (re-pressed every 5 s, legs kicking), sound playing, for `SHOW_MS`. Motion is ignored. | Light off, relay open, `stop` sent; `COOLDOWN` |
 | `COOLDOWN` | Motion ignored for `COOLDOWN_MS` (5 s). | `IDLE` |
@@ -175,7 +175,7 @@ Type a letter in the serial monitor and press Enter:
 
 Publishing `ON` to `elf/light/set` also runs a full show (see below).
 
-If someone is still in front of the sensor when the cooldown ends, a new show starts right away, because `IDLE` reacts to the PIR being HIGH, not to it changing.
+Motion during playback, either fade, or cooldown is discarded. A PIR held high across the return to idle cannot start another show: it must read low after both cooldown and projector readiness, then high. Projector updates never change the operator’s `AUTO` / `OFF` setting. Manual shows remain available while motion is inhibited, including when MQTT or the projector is offline.
 
 The board's on-board blue LED (GPIO2) mirrors the raw PIR output, and `PIR: HIGH` / `PIR: LOW` lines are logged for debugging.
 
@@ -201,7 +201,7 @@ Schematics for both boards are in [`hardware/`](hardware/README.md) (KiCad).
 
 ## WiFi and MQTT
 
-The board connects to WiFi and then to an MQTT broker in the background. It publishes everything it does and accepts commands. The light keeps working with or without a network, and both connections retry on their own.
+The board connects to WiFi and then to an MQTT broker in the background. It publishes everything it does and accepts commands. Manual shows keep working with or without a network; automatic motion requires the projector to be ready, and both connections retry on their own.
 
 ### Setup
 
@@ -234,6 +234,9 @@ These are the default topics. An empty listener cell means no live prop subscrib
 |---|---|---|---|
 | `elf/audio` | `stop` | Raspberry Pi projector (`projector-santa.sh`) | At show end, including an early stop, fades from the idle loop into a random Santa video, then back to the loop. Ignores cues while a Santa video plays. |
 | `elf/audio` | `play` | | Signals the start of show audio. |
+| `elf/projector/state` | `busy` / `idle` / `offline` (retained) | Main board | Inhibits motion during startup, playback, both fades, or player unavailability. `idle` is published only after the loop’s fade-in completes; live confirmation is required to rearm. |
+| `elf/projector/query` | Unique boot/sequence token, e.g. `1234abcd-00000001` | Pi player | Requests the live state after the stop cue, on reconnect, or while waiting. Not retained. |
+| `elf/projector/ack` | `<token>:busy` / `<token>:idle` / `<token>:offline` | Main board | Only a matching, non-retained `idle` reply releases the motion gate. Not retained. |
 | `elf/intro/end` | `end` | | Reports that the intro track finished naturally during a playback test. |
 | `elf/light/set` | `ON` | Main board | Starts a manual show with spotlight, sound and legs, even during warm-up or with motion disabled. Ignores the command if a show is running. |
 | `elf/light/set` | `OFF` | Main board | Ends a running show, turns off the spotlight, stops the legs and sound, sends `elf/audio` `stop`, and enters cooldown. |
@@ -254,6 +257,10 @@ These are the default topics. An empty listener cell means no live prop subscrib
 | `elf/legs/state` | `IDLE` / `KICKING` | | Reports the last state received from the legs. |
 | `elf/legs/rssi` | Signal strength in dBm, e.g. `-52` | | Reports the strength of the legs’ ESP-NOW signal at the main board. |
 | `elf/pong` | JSON with `uptime_s`, `rssi`, `state` | | Returns the main board’s snapshot to whoever sent `PING`. |
+
+The Pi player owns its MQTT connection and publishes its actual state on reconnect. Clean exit publishes retained `offline`; process failure or connection loss uses a retained `offline` Last Will (15-second keepalive). Install its dependency on the Pi with `sudo apt install mpv python3 python3-paho-mqtt`. The launcher passes broker credentials through the environment and replaces itself with the player, so no surviving launcher can advertise readiness. `--now` uses the same busy/idle transitions as MQTT cues.
+
+Before every show-end `stop`, including early stops, the main board invalidates readiness. It sends a fresh query every two seconds while inhibited, after the stop on the same MQTT connection. The player accepts the stop and marks itself busy synchronously before answering subsequent queries. A cached `idle` cannot clear this handoff. If the QoS 0 stop was lost, a matching live idle reply reconciles the wait without replaying the missed Santa clip. Queries also recover missed state messages and player restarts. Disconnects or an overflowing receive queue invalidate readiness and outstanding tokens. The retry interval alone never rearms motion.
 
 The main board sends audio cues immediately at QoS 0. It retains the status topics from `elf/status` through `elf/legs/rssi` in the table and refreshes available values when it reconnects. Audio cues, kick reports, pongs and the Mac’s intro-end cue are transient.
 
@@ -347,3 +354,22 @@ The board (`esp32:esp32:esp32`) is set in `sketch.yaml`. It needs the ESP32 core
 WiFi, ESP-NOW and the MQTT client come with the ESP32 core.
 
 If the upload stalls at `Connecting...`, hold the board's **BOOT** button until it starts writing.
+
+### Projector interlock verification
+
+Local regression checks (no connected hardware required):
+
+```sh
+python3 -m unittest discover -s elf/tests -v  # from repository root
+c++ -std=c++11 elf/tests/projector_gate_test.cpp -o /tmp/elf-projector-gate-test
+/tmp/elf-projector-gate-test
+arduino-cli compile elf
+bash -n elf/projector/projector-santa.sh
+```
+
+On the installed props, verify these scenarios before deployment:
+
+- Play a clip longer than cooldown; trip the PIR during the clip and return fade. Hold high across idle, then read low/high: exactly one automatic show should start.
+- Stop a show early with `elf/light/set OFF`, delay the projector’s busy update, and check inhibition. Test manual starts and mode `OFF` during the wait.
+- Start the boards/player in both orders; exit the player cleanly and kill it unexpectedly; disconnect MQTT during playback and restart the Pi. Motion must remain inhibited until live readiness is confirmed.
+- Drop a stop cue or busy/idle update and check recovery through matching query/ack tokens. No missed cue is replayed, and no timeout by itself permits motion.
