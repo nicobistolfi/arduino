@@ -28,6 +28,7 @@
 // (ESP-IDF's MQTT client has its own task), so the light works with or without a network.
 
 #include <WiFi.h>
+#include "projector_gate.h"
 #include "mqtt_client.h"
 #include "audio.h"  // DFPlayer Mini wrapper; needs the DFRobotDFPlayerMini library (see README.md)
 #include "elf_link.h"  // ESP-NOW link to the legs board (shared with ../elf-legs)
@@ -113,7 +114,7 @@ uint16_t showTrack = 0;            // DFPlayer track playing for this show (0 = 
 bool trackTimesShow = false;       // the show ends when showTrack ends (BUSY), not after showMs
 const char* showReason = "";       // "motion" or "manual"
 int lastPir = LOW;
-bool pirNeedsLow = false;          // after a show, PIR must read LOW once before the next motion counts
+bool pirNeedsLow = true;          // after a show, PIR must read LOW once before the next motion counts
 const unsigned long PREVIEW_MS = 5000;   // length of the serial "p" test: light, legs and sound, then it stops
 bool armed = false;               // PIR warm-up finished
 bool autoMode = true;              // false = motion does not start shows (elf/mode/set OFF)
@@ -154,6 +155,15 @@ QueueHandle_t mqttInbox = nullptr;
 volatile bool mqttConnected = false;
 volatile bool mqttJustConnected = false;
 char mqttClientId[24];
+ProjectorGate projector;
+unsigned long projectorBoot = 0, projectorSequence = 0, projectorQueryAt = 0;
+volatile bool mqttStateLost = false;
+
+void inhibitProjector() {
+  projector.inhibit();
+  pirNeedsLow = true;
+}
+
 
 // ---------------------------------------------------------------- logging
 
@@ -300,6 +310,7 @@ void startShow(const char* reason) {
 void endShow(bool aborted) {
   setBrightness(0);
   releaseElf();
+  inhibitProjector();  // before the QoS 0 cue: cached idle must not rearm motion
   cueAudio("stop");
   // Stop the track unless it already ended by itself (the normal end of a track-timed show).
   if (showTrack != 0 && (aborted || !trackTimesShow || audio::isPlaying())) audio::stop();
@@ -464,6 +475,7 @@ void onMqttEvent(void*, esp_event_base_t, int32_t eventId, void* eventData) {
       break;
     case MQTT_EVENT_DISCONNECTED:
       mqttConnected = false;
+      mqttStateLost = true;
       break;
     case MQTT_EVENT_DATA: {
       if (event->current_data_offset != 0) return;  // continuation of a fragmented message
@@ -473,7 +485,7 @@ void onMqttEvent(void*, esp_event_base_t, int32_t eventId, void* eventData) {
       msg.tooLong = event->total_data_len >= (int)sizeof(msg.payload);
       if (!msg.tooLong) memcpy(msg.payload, event->data, event->data_len);
       msg.retained = event->retain;
-      xQueueSend(mqttInbox, &msg, 0);  // drop if the queue is full
+      if (xQueueSend(mqttInbox, &msg, 0) != pdTRUE) mqttStateLost = true;
       break;
     }
     default:
@@ -623,7 +635,7 @@ void handleCmd(const char* payload) {
     logLine("restarting");
     releaseElf();  // STOP to the legs (they'd also let go on their own after 3 s)
     setBrightness(0);
-    if (showRunning()) cueAudio("stop");
+    if (showRunning()) endShow(true);
     audio::stop();
     if (mqtt != nullptr && mqttConnected) {
       esp_mqtt_client_publish(mqtt, TOPIC("status"), "offline", 0, 1, 1);
@@ -639,9 +651,17 @@ void handleMqttMessage(const MqttMessage& msg) {
   printTimestamp();
   Serial.printf("MQTT in: %s %s%s\n", msg.topic, msg.tooLong ? "(payload too long)" : msg.payload,
                 msg.retained ? " (retained)" : "");
-  if (msg.tooLong) return;
+  if (msg.tooLong) {
+    if (strcmp(msg.topic, TOPIC("projector/state")) == 0) inhibitProjector();
+    return;
+  }
 
-  if (strcmp(msg.topic, TOPIC("mode/set")) == 0) {
+  if (strcmp(msg.topic, TOPIC("projector/state")) == 0) {
+    projector.onState(msg.payload);
+    if (!projector.ready) pirNeedsLow = true;
+  } else if (strcmp(msg.topic, TOPIC("projector/ack")) == 0) {
+    projector.acknowledge(msg.payload, msg.retained);
+  } else if (strcmp(msg.topic, TOPIC("mode/set")) == 0) {
     handleModeCommand(msg.payload);
   } else if (strcmp(msg.topic, TOPIC("config/set")) == 0) {
     handleConfigCommand(msg.payload);
@@ -678,8 +698,16 @@ void checkNetwork() {
     logLine(mqttConnected ? "MQTT connected" : "MQTT disconnected, retrying");
   }
 
+  if (mqttStateLost || mqttJustConnected || !mqttConnected) {
+    mqttStateLost = false;
+    inhibitProjector();
+    // Never accept a queued reply from the previous connection or before an overflow.
+    xQueueReset(mqttInbox);
+  }
   if (mqttJustConnected) {
     mqttJustConnected = false;
+    esp_mqtt_client_subscribe_single(mqtt, TOPIC("projector/state"), 1);
+    esp_mqtt_client_subscribe_single(mqtt, TOPIC("projector/ack"), 1);
     esp_mqtt_client_subscribe_single(mqtt, TOPIC("light/set"), 1);
     esp_mqtt_client_subscribe_single(mqtt, TOPIC("mode/set"), 1);
     esp_mqtt_client_subscribe_single(mqtt, TOPIC("config/set"), 1);
@@ -690,6 +718,13 @@ void checkNetwork() {
   MqttMessage msg;
   while (mqttInbox != nullptr && xQueueReceive(mqttInbox, &msg, 0) == pdTRUE) {
     handleMqttMessage(msg);
+  }
+  if (mqttConnected && !projector.ready && millis() - projectorQueryAt >= 2000) {
+    projectorQueryAt = millis();
+    projector.request(projectorBoot, ++projectorSequence);
+    // Same connection as stop, sent afterwards. A live idle reply also reconciles a
+    // dropped stop cue without replaying a Santa clip. Retry if either packet is lost.
+    esp_mqtt_client_publish(mqtt, TOPIC("projector/query"), projector.query, 0, 0, 0);
   }
 }
 
@@ -706,6 +741,7 @@ void setup() {
   Serial.begin(115200);
   logLine("Elf starting, PIR warming up for 60 s");
 
+  projectorBoot = esp_random();
   mqttInbox = xQueueCreate(10, sizeof(MqttMessage));
   legsInbox = xQueueCreate(8, sizeof(LegsMessage));
 
@@ -758,8 +794,7 @@ void loop() {
       break;
 
     case IDLE:
-      if (pir == LOW) pirNeedsLow = false;
-      if (autoMode && pir == HIGH && !pirNeedsLow) {
+      if (projector.motionAllowed(mqttConnected, autoMode, pir == HIGH, pirNeedsLow)) {
         logLine("MOTION");
         startShow("motion");
       }
