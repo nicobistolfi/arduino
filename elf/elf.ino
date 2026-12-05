@@ -3,10 +3,11 @@
 // When the HC-SR501 PIR sensor detects motion, one show runs on a single clock:
 //   t = 0                     spotlight (IRLB8721 MOSFET on GPIO26) turns on (or fades up if LIGHT_FADE)
 //   t = LEAD_MS - AUDIO_LAG   "play" is published on elf/audio, so the Mac's sound starts at LEAD_MS
-//   t = LEAD_MS               relay (GPIO25) closes and holds the elf's button: legs start kicking.
-//                             The toy stops on its own after one routine even with the button held,
-//                             so every KICK_MS the relay lets go for KICK_GAP_MS and presses again.
-//   t = LEAD_MS + SHOW_MS     relay opens, light goes off, "stop" on elf/audio: everything ends together
+//   t = LEAD_MS - LEGS_LAG    START is sent over ESP-NOW to the legs board (../elf-legs), which closes its relay
+//                             across the elf's button so the legs start kicking at LEAD_MS. The toy stops on
+//                             its own after one routine even with the button held, so the legs board lets go
+//                             for KICK_GAP_MS every KICK_MS and presses again (it runs that cycle itself).
+//   t = LEAD_MS + SHOW_MS     STOP to the legs, light goes off, "stop" on elf/audio: everything ends together
 // then a cooldown. SHOW_MS is the length of the sound (001.mp3, trimmed to the audible part).
 //
 // Audio on a DFPlayer Mini (audio.h / audio.cpp): at the "play" cue, the show's track (see
@@ -19,17 +20,26 @@
 //   0001.mp3  elf intro: the "388 Wentworth Ct" sound (same as 001.mp3 for the Mac, 14.3 s)
 // Board: ESP32 Dev Module (30-pin, CP2102 USB). See README.md for the topics.
 //
+// Two boards: this one is the initiator (PIR, spotlight, sound, MQTT, the show clock). The legs board is the
+// responder. The ESP-NOW protocol is in elf_link.h (shared with elf-legs). If the legs board is offline, shows
+// still run (light + sound) and the log says so.
+//
 // Fully non-blocking: all timing uses millis(). WiFi and MQTT run in the background
 // (ESP-IDF's MQTT client has its own task), so the light works with or without a network.
 
 #include <WiFi.h>
 #include "mqtt_client.h"
 #include "audio.h"  // DFPlayer Mini wrapper; needs the DFRobotDFPlayerMini library (see README.md)
+#include "elf_link.h"  // ESP-NOW link to the legs board (shared with ../elf-legs)
 
 #if __has_include("secrets.h")
 #include "secrets.h"  // WiFi and MQTT credentials (not committed)
 #else
 #error "Missing secrets.h: copy secrets.example.h to secrets.h and fill in your details."
+#endif
+
+#ifndef LEGS_MAC
+#error "secrets.h is missing LEGS_MAC (the legs board's MAC address): copy it from secrets.example.h."
 #endif
 
 #if !defined(MQTT_HOST) || !defined(MQTT_PORT) || !defined(MQTT_USER) || !defined(MQTT_PASSWORD)
@@ -40,8 +50,7 @@
 const int PIR_PIN   = 27;  // HC-SR501 OUT (jumper on H, time knob at minimum)
 const int LIGHT_PIN = 26;  // -> 1k -> PN2222 base (10k to GND); collector -> IRLB8721 gate, 1k pullup to VIN 5V
 const bool LIGHT_INVERTED = true;  // PN2222 level shifter inverts: pin LOW = gate at 5V = spotlight on
-const int ELF_PIN   = 25;  // -> PN2222 -> 5V relay across the elf's "try me" button; HIGH = pressed.
-                           // (D7 on the UNO version. Never use GPIO6-11 on the ESP32: they run the flash chip.)
+// GPIO25 is free: the elf's "try me" relay now lives on the legs board (../elf-legs).
 const int DFPLAYER_RX_PIN   = 16;  // ESP32 UART2 RX <- DFPlayer TX
 const int DFPLAYER_TX_PIN   = 17;  // ESP32 UART2 TX -> 1k -> DFPlayer RX
 const int DFPLAYER_BUSY_PIN = 4;   // DFPlayer BUSY: LOW while playing
@@ -74,9 +83,13 @@ const unsigned long COOLDOWN_MS  = 5000;   // ignore motion this long after the 
 
 const unsigned long KICK_MS      = 5000;   // during the show, hold the button this long...
 const unsigned long KICK_GAP_MS  = 100;    // ...then release it this long and press again (restarts the toy's routine)
-const unsigned long ELF_PULSE_MS = 300;
+const unsigned long ELF_PULSE_MS = 300;    // length of the single legs press fired by the serial "k" test
+const unsigned long LEGS_LAG_MS  = 5;      // ESP-NOW delay: START is sent this much early (config legs_lag_ms)
+const unsigned long LEGS_HEARTBEAT_MS = 1000;      // while the legs are kicking, a heartbeat this often (their watchdog)
+const unsigned long LEGS_OFFLINE_MS   = 5000;      // no STATUS from the legs board this long = offline
+const uint8_t legsMac[6] = LEGS_MAC;
 const unsigned long TRACK_START_TIMEOUT_MS = 1000;  // BUSY must go LOW this soon after play, else use SHOW_MS
-const unsigned long MAX_TRACK_MS = 120000;          // safety: end the show if BUSY stays LOW this long    // length of the single press fired by the serial "k" test
+const unsigned long MAX_TRACK_MS = 120000;          // safety: end the show if BUSY stays LOW this long
 
 // Accepted ranges for elf/config/set
 const long MAX_LEAD_MS = 5000;                           // 0 .. 5 s
@@ -105,13 +118,21 @@ const unsigned long PREVIEW_MS = 5000;   // length of the serial "p" test: light
 bool armed = false;               // PIR warm-up finished
 bool autoMode = true;              // false = motion does not start shows (elf/mode/set OFF)
 int brightness = 0;                // current PWM level, 0..255
-bool elfPressed = false;           // relay currently closed
-bool elfTimed = false;             // true = a "k" test press, released after ELF_PULSE_MS
-unsigned long elfPressedAt = 0;
+bool legsKicking = false;          // START sent to the legs board and no STOP yet
+bool legsCued = false;             // START already sent for this show
+unsigned long lastHeartbeatAt = 0;
+bool legsLinkUp = false;           // ESP-NOW started and the legs MAC is set
+bool legsOnline = false;           // a STATUS arrived from the legs board within LEGS_OFFLINE_MS
+unsigned long legsLastSeenAt = 0;
+uint8_t legsState = elflink::LEGS_IDLE;  // as reported by the legs board
+bool legsStateKnown = false;
+int legsRssi = 0;
+unsigned long legsRssiPublishedAt = 0;
 
 unsigned long leadMs     = LEAD_MS;
 unsigned long showMs     = SHOW_MS;
 unsigned long audioLagMs = AUDIO_LAG_MS;
+unsigned long legsLagMs  = LEGS_LAG_MS;
 unsigned long cooldownMs = COOLDOWN_MS;
 unsigned long kickMs     = KICK_MS;      // button held this long per press (config kick_ms)
 unsigned long kickGapMs  = KICK_GAP_MS;  // ...then released this long (config kick_gap_ms)
@@ -124,6 +145,10 @@ struct MqttMessage {
   bool retained;
   bool tooLong;
 };
+// A frame from the legs board, handed from the WiFi task to loop().
+struct LegsMessage { elflink::Frame frame; int rssi; };
+QueueHandle_t legsInbox = nullptr;
+
 esp_mqtt_client_handle_t mqtt = nullptr;
 QueueHandle_t mqttInbox = nullptr;
 volatile bool mqttConnected = false;
@@ -166,10 +191,10 @@ void cueAudio(const char* command) {
 }
 
 void publishConfig() {
-  char json[224];
+  char json[256];
   snprintf(json, sizeof(json),
-           "{\"lead_ms\":%lu,\"show_ms\":%lu,\"audio_lag_ms\":%lu,\"cooldown_ms\":%lu,\"kick_ms\":%lu,\"kick_gap_ms\":%lu,\"volume\":%u}",
-           leadMs, showMs, audioLagMs, cooldownMs, kickMs, kickGapMs, audioVolume);
+           "{\"lead_ms\":%lu,\"show_ms\":%lu,\"audio_lag_ms\":%lu,\"cooldown_ms\":%lu,\"kick_ms\":%lu,\"kick_gap_ms\":%lu,\"legs_lag_ms\":%lu,\"volume\":%u}",
+           leadMs, showMs, audioLagMs, cooldownMs, kickMs, kickGapMs, legsLagMs, audioVolume);
   publish(TOPIC("config"), json, true);
 }
 
@@ -178,6 +203,18 @@ void publishInfo() {
   snprintf(json, sizeof(json), "{\"ip\":\"%s\",\"rssi\":%d,\"client_id\":\"%s\",\"uptime_s\":%lu}",
            WiFi.localIP().toString().c_str(), WiFi.RSSI(), mqttClientId, millis() / 1000);
   publish(TOPIC("info"), json, true);
+}
+
+// Retained legs topics: elf/legs/status online|offline, elf/legs/state IDLE|KICKING, elf/legs/rssi (dBm, as the main board hears it).
+void publishLegs() {
+  publish(TOPIC("legs/status"), legsOnline ? "online" : "offline", true);
+  if (legsStateKnown) publish(TOPIC("legs/state"), elflink::legsStateName(legsState), true);
+  if (legsOnline) {
+    char rssi[8];
+    snprintf(rssi, sizeof(rssi), "%d", legsRssi);
+    publish(TOPIC("legs/rssi"), rssi, true);
+    legsRssiPublishedAt = millis();
+  }
 }
 
 bool showRunning() {
@@ -193,6 +230,7 @@ void publishSnapshot() {
   publish(TOPIC("mode"), autoMode ? "AUTO" : "OFF", true);
   publishConfig();
   publishInfo();
+  publishLegs();
 }
 
 // ---------------------------------------------------------------- state machine
@@ -250,6 +288,7 @@ void startShow(const char* reason) {
   pirNeedsLow = true;
   showT0 = millis();
   audioCued = false;
+  legsCued = false;
   showReason = reason;
   printTimestamp();
   Serial.printf("SHOW START (%s)\n", reason);
@@ -271,66 +310,107 @@ void endShow(bool aborted) {
   enterState(COOLDOWN);
 }
 
-// ---------------------------------------------------------------- elf relay
+// ---------------------------------------------------------------- legs (ESP-NOW)
 
-// Closes the relay. timed = true releases it after ELF_PULSE_MS (the "k" test);
-// timed = false holds it until releaseElf() (the light show).
+// The relay across the elf's "try me" button is on the legs board now. This side only sends commands;
+// the legs board runs the hold / release / re-press cycle itself (kick_ms, kick_gap_ms) and has its own failsafes.
+
+const int LEGS_REPEATS = 3;  // START and STOP go out back to back, same seq; the legs board drops the repeats
+
+// Legs start kicking (held, with a short re-press every kick_ms) until releaseElf().
+// timed = true is the serial "k" test: one short press.
 void pressElf(const char* reason, bool timed) {
-  if (elfPressed) {
-    if (!timed && elfTimed) {
-      elfTimed = false;  // a test press is running: keep holding it for the show instead
-      logLine("elf -> HELD");
-    }
-    return;
-  }
-  digitalWrite(ELF_PIN, HIGH);
-  elfPressed = true;
-  elfTimed = timed;
-  elfPressedAt = millis();
+  if (!timed && legsKicking) return;
   printTimestamp();
   Serial.printf("ELF KICK (%s)\n", reason);
-  logLine(timed ? "elf -> PRESSED" : "elf -> HELD");
+  if (!legsLinkUp) {
+    logLine("legs link not set up (LEGS_MAC): no kick");
+  } else if (!legsOnline) {
+    logLine("legs offline: no kick (sending anyway)");
+  }
+  if (timed) {
+    elflink::send(elflink::PULSE, 0, ELF_PULSE_MS, 0, 0, LEGS_REPEATS);
+    logLine("legs <- PULSE");
+  } else {
+    // max_ms is only a safety net on the legs board; the main board ends the show with STOP.
+    unsigned long maxMs = max(showMs, MAX_TRACK_MS) + 2000;
+    elflink::send(elflink::START, 0, kickMs, kickGapMs, maxMs, LEGS_REPEATS);
+    legsKicking = true;
+    lastHeartbeatAt = millis();
+    logLine("legs <- START");
+  }
   publish(TOPIC("kick"), reason, false);
 }
 
-// During the show: hold the button for KICK_MS, let go for KICK_GAP_MS, press again, and so on.
-// The cycle is timed from the moment the legs started (showT0 + leadMs), so it never drifts.
-void updateKickCycle(unsigned long sinceKickStart) {
-  unsigned long cycle = sinceKickStart / (kickMs + kickGapMs);
-  bool hold = sinceKickStart % (kickMs + kickGapMs) < kickMs;
-  if (hold && !elfPressed) {
-    digitalWrite(ELF_PIN, HIGH);
-    elfPressed = true;
-    elfTimed = false;
-    elfPressedAt = millis();
-    printTimestamp();
-    Serial.printf("elf -> HELD again (re-press %lu)\n", cycle);
-  } else if (!hold && elfPressed) {
-    digitalWrite(ELF_PIN, LOW);
-    elfPressed = false;
-    logLine("elf -> gap");
-  }
-}
-
+// STOP to the legs, if they were told to kick.
 void releaseElf() {
-  if (!elfPressed) return;
-  digitalWrite(ELF_PIN, LOW);
-  elfPressed = false;
-  elfTimed = false;
-  logLine("elf -> RELEASED");
+  if (!legsKicking) return;
+  legsKicking = false;
+  elflink::send(elflink::STOP, 0, 0, 0, 0, LEGS_REPEATS);
+  logLine("legs <- STOP");
 }
 
-// Ends a timed test press once ELF_PULSE_MS is up. Called every loop.
-void updateElf() {
-  if (elfPressed && elfTimed && millis() - elfPressedAt >= ELF_PULSE_MS) {
-    releaseElf();
+// While the legs are kicking, a heartbeat every second keeps their watchdog from letting go.
+void updateLegsHeartbeat() {
+  if (legsKicking && millis() - lastHeartbeatAt >= LEGS_HEARTBEAT_MS) {
+    lastHeartbeatAt = millis();
+    elflink::send(elflink::HEARTBEAT);
   }
+}
+
+// Frames from the legs board arrive on the WiFi task; they're queued here and handled in loop().
+void onLegsFrame(const elflink::Frame& frame, int rssi) {
+  LegsMessage msg = { frame, rssi };
+  xQueueSend(legsInbox, &msg, 0);  // drop if the queue is full
+}
+
+const char* legsStatusText() {
+  static char text[96];
+  if (!legsLinkUp) return "legs: link not set up (LEGS_MAC is 00:00:00:00:00:00 or ESP-NOW failed)";
+  if (!legsOnline) return "legs: OFFLINE (no status from the legs board)";
+  snprintf(text, sizeof(text), "legs: online, %s, signal %d dBm", elflink::legsStateName(legsState), legsRssi);
+  return text;
+}
+
+void handleLegsFrame(const LegsMessage& msg) {
+  if (msg.frame.type != elflink::STATUS) return;
+  legsLastSeenAt = millis();
+  legsRssi = msg.rssi;
+  bool stateChanged = !legsStateKnown || msg.frame.state != legsState;
+  legsState = msg.frame.state;
+  legsStateKnown = true;
+  if (!legsOnline) {
+    legsOnline = true;
+    logLine("legs ONLINE");
+    publishLegs();
+  } else if (stateChanged) {
+    printTimestamp();
+    Serial.printf("legs state -> %s\n", elflink::legsStateName(legsState));
+    publishLegs();
+  } else if (millis() - legsRssiPublishedAt >= 30000) {
+    publishLegs();
+  }
+}
+
+// Called every loop: drains the legs board's frames and notices when it stops talking.
+void updateLegs() {
+  LegsMessage msg;
+  while (legsInbox != nullptr && xQueueReceive(legsInbox, &msg, 0) == pdTRUE) {
+    handleLegsFrame(msg);
+  }
+  if (legsOnline && millis() - legsLastSeenAt >= LEGS_OFFLINE_MS) {
+    legsOnline = false;
+    logLine("legs OFFLINE (no status for 5 s)");
+    publishLegs();
+  }
+  updateLegsHeartbeat();
 }
 
 void handleModeCommand(const char* payload);
 
 // Serial test commands (type the letter, then Enter):
-//   k  fires one short elf press without the PIR
+//   k  fires one short legs press (over ESP-NOW) without the PIR
+//   l  prints whether the legs board is online
 //   r  turns the motion sensor on/off: same as elf/mode/set AUTO / OFF (a running show isn't stopped)
 //   p  5 s test:  light on, elf kicking and the track playing, then all stop (no PIR needed)
 //   d  DFPlayer serial diagnostic: sends one query and prints what comes back (also: jumper GPIO17 to GPIO16 for a loopback test)
@@ -341,7 +421,7 @@ void handleSerialInput() {
     int c = Serial.read();
     if (c == 'k' || c == 'K') {
       if (!armed) {
-        logLine("k ignored: the elf stays off during PIR warm-up");
+        logLine("k ignored: the legs stay off during PIR warm-up");
       } else {
         pressElf("serial test", true);
       }
@@ -356,6 +436,9 @@ void handleSerialInput() {
       }
     } else if (c == 'd' || c == 'D') {
       audio::diagnose();
+    } else if (c == 'l' || c == 'L') {
+      elflink::send(elflink::PING);  // the legs board answers with a STATUS right away
+      logLine(legsStatusText());
     } else if (c == 'a' || c == 'A') {
       logLine(audio::statusText());
     } else if (c == 't' || c == 'T') {
@@ -478,25 +561,26 @@ void handleModeCommand(const char* payload) {
 // in progress can never fall out of sync with its sound.
 void handleConfigCommand(const char* payload) {
   long lead = leadMs, show = showMs, lag = audioLagMs, cool = cooldownMs, vol = audioVolume;
-  long kick = kickMs, gap = kickGapMs;
+  long kick = kickMs, gap = kickGapMs, legsLag = legsLagMs;
   int foundLead = jsonInt(payload, "lead_ms", lead);
   int foundShow = jsonInt(payload, "show_ms", show);
   int foundLag  = jsonInt(payload, "audio_lag_ms", lag);
   int foundCool = jsonInt(payload, "cooldown_ms", cool);
   int foundKick = jsonInt(payload, "kick_ms", kick);
   int foundGap  = jsonInt(payload, "kick_gap_ms", gap);
+  int foundLegsLag = jsonInt(payload, "legs_lag_ms", legsLag);
   int foundVol  = jsonInt(payload, "volume", vol);
-  bool timing = foundLead + foundShow + foundLag + foundCool + foundKick + foundGap > 0;
+  bool timing = foundLead + foundShow + foundLag + foundCool + foundKick + foundGap + foundLegsLag > 0;
 
   if (payload[0] != '{' || foundLead < 0 || foundShow < 0 || foundLag < 0 || foundCool < 0 ||
-      foundKick < 0 || foundGap < 0 || foundVol < 0 || (!timing && foundVol == 0)) {
+      foundKick < 0 || foundGap < 0 || foundLegsLag < 0 || foundVol < 0 || (!timing && foundVol == 0)) {
     logLine("ignored: config/set expects JSON like {\"lead_ms\":500,\"show_ms\":14340,\"audio_lag_ms\":40,\"cooldown_ms\":5000,\"volume\":25}");
     return;
   }
   if (lead > MAX_LEAD_MS || show < MIN_SHOW_MS || show > MAX_SHOW_MS ||
-      lag > lead || cool > MAX_COOLDOWN_MS || vol > 30 ||
+      lag > lead || legsLag > lead || cool > MAX_COOLDOWN_MS || vol > 30 ||
       kick < 500 || kick > 60000 || gap < 20 || gap > 2000) {
-    logLine("ignored: config out of range (lead_ms 0-5000, show_ms 1000-600000, audio_lag_ms 0-lead_ms, cooldown_ms 0-600000, kick_ms 500-60000, kick_gap_ms 20-2000, volume 0-30)");
+    logLine("ignored: config out of range (lead_ms 0-5000, show_ms 1000-600000, audio_lag_ms 0-lead_ms, legs_lag_ms 0-lead_ms, cooldown_ms 0-600000, kick_ms 500-60000, kick_gap_ms 20-2000, volume 0-30)");
     return;
   }
 
@@ -517,9 +601,10 @@ void handleConfigCommand(const char* payload) {
       cooldownMs = cool;
       kickMs = kick;
       kickGapMs = gap;
+      legsLagMs = legsLag;
       printTimestamp();
-      Serial.printf("config -> lead_ms=%lu show_ms=%lu audio_lag_ms=%lu cooldown_ms=%lu kick_ms=%lu kick_gap_ms=%lu\n",
-                    leadMs, showMs, audioLagMs, cooldownMs, kickMs, kickGapMs);
+      Serial.printf("config -> lead_ms=%lu show_ms=%lu audio_lag_ms=%lu cooldown_ms=%lu kick_ms=%lu kick_gap_ms=%lu legs_lag_ms=%lu\n",
+                    leadMs, showMs, audioLagMs, cooldownMs, kickMs, kickGapMs, legsLagMs);
     }
   }
   publishConfig();
@@ -531,9 +616,12 @@ void handleCmd(const char* payload) {
     snprintf(json, sizeof(json), "{\"uptime_s\":%lu,\"rssi\":%d,\"state\":\"%s\"}",
              millis() / 1000, WiFi.RSSI(), STATE_NAMES[state]);
     publish(TOPIC("pong"), json, false);
+  } else if (strcasecmp(payload, "PING_LEGS") == 0) {
+    elflink::send(elflink::PING);
+    logLine(legsStatusText());
   } else if (strcasecmp(payload, "RESTART") == 0) {
     logLine("restarting");
-    digitalWrite(ELF_PIN, LOW);
+    releaseElf();  // STOP to the legs (they'd also let go on their own after 3 s)
     setBrightness(0);
     if (showRunning()) cueAudio("stop");
     audio::stop();
@@ -543,7 +631,7 @@ void handleCmd(const char* payload) {
     }
     ESP.restart();
   } else {
-    logLine("ignored: cmd expects PING or RESTART");
+    logLine("ignored: cmd expects PING, PING_LEGS or RESTART");
   }
 }
 
@@ -610,8 +698,6 @@ void checkNetwork() {
 void setup() {
   pinMode(LIGHT_PIN, OUTPUT);
   digitalWrite(LIGHT_PIN, LIGHT_INVERTED ? HIGH : LOW);  // first thing: spotlight off
-  pinMode(ELF_PIN, OUTPUT);
-  digitalWrite(ELF_PIN, LOW);  // first thing: relay open at boot and through warm-up
   pinMode(PIR_PIN, INPUT_PULLDOWN);  // an unconnected or broken-wire PIR reads LOW instead of floating and toggling
   pinMode(LIGHT_PIN, OUTPUT);
   pinMode(LED_BUILTIN, OUTPUT);
@@ -621,6 +707,7 @@ void setup() {
   logLine("Elf starting, PIR warming up for 60 s");
 
   mqttInbox = xQueueCreate(10, sizeof(MqttMessage));
+  legsInbox = xQueueCreate(8, sizeof(LegsMessage));
 
   audio::begin(DFPLAYER_RX_PIN, DFPLAYER_TX_PIN, DFPLAYER_BUSY_PIN, AUDIO_VOLUME);  // finds the player in the background
 
@@ -631,11 +718,17 @@ void setup() {
   printTimestamp();
   Serial.printf("WiFi connecting to %s\n", WIFI_SSID);
 
+  printTimestamp();
+  Serial.printf("ESP-NOW: this board's MAC %s (put it in elf-legs/secrets.h as MAIN_MAC)\n", WiFi.macAddress().c_str());
+  if (!elflink::macIsSet(legsMac)) logLine("LEGS_MAC is not set in secrets.h: no legs until it is");
+  legsLinkUp = elflink::begin(legsMac, onLegsFrame);
+  if (!legsLinkUp) logLine("ESP-NOW link to the legs board NOT started");
+
   enterState(WARMUP);
 }
 
 void loop() {
-  updateElf();
+  updateLegs();
   audio::update();
   checkNetwork();
   handleSerialInput();
@@ -679,10 +772,13 @@ void loop() {
         audioCued = true;
         startShowAudio();  // sound comes out audioLagMs from now = when the legs start
       }
+      if (!legsCued && t >= (leadMs > legsLagMs ? leadMs - legsLagMs : 0)) {
+        legsCued = true;
+        pressElf(showReason, false);  // START to the legs: they kick (held, re-pressed every kick_ms) until STOP
+      }
       if (t >= leadMs) {
         setBrightness(255);
         enterState(SHOW);
-        pressElf(showReason, false);  // legs start: held (with a short re-press every KICK_MS) until the show ends
       } else {
         setBrightness(LIGHT_FADE ? (int)(255UL * t / leadMs) : 255);  // leadMs > 0 here, since t < leadMs
       }
@@ -719,7 +815,6 @@ void loop() {
         endShow(false);
         break;
       }
-      updateKickCycle(t - leadMs);
       break;
     }
 
