@@ -1,10 +1,10 @@
 # elf
 
-A motion-triggered show. When the HC-SR501 PIR sensor detects motion, a 12V LED spotlight (switched by an IRLB8721 MOSFET on GPIO26) turns on. 0.5 seconds later, an elf animatronic starts kicking and a sound starts playing on a Mac. When the sound ends, the legs stop and the light goes off at the same moment. Then motion is ignored for a 5-second cooldown. Every step prints to the serial monitor at 115200 baud with a timestamp.
+A motion-triggered show. When the HC-SR501 PIR sensor detects motion, a 12V LED spotlight (switched by an IRLB8721 MOSFET on GPIO26) turns on. 0.5 seconds later, an elf animatronic starts kicking and the DFPlayer Mini starts playing the show track through its speaker. When the sound ends, the legs stop and the light goes off at the same moment. Then motion is ignored for a 5-second cooldown. Every step prints to the serial monitor at 115200 baud with a timestamp.
 
 Runs on **two ESP32 Dev Modules** (30-pin, CP2102 USB) linked by ESP-NOW: this **main board** (initiator: PIR, spotlight, sound, MQTT, the show clock) and the **legs board** in [`../elf-legs`](../elf-legs/README.md) (responder: the relay that makes the elf kick). See [Two-board setup](#two-board-setup). It was first built on an ELEGOO UNO R3.
 
-The three LEDs stand in for a 12V spotlight in the final build. The elf kicks while a relay holds down its *try me* button. The sound plays on a DFPlayer Mini with its own speaker, and/or on a Mac through `kick-sound.sh`, cued over MQTT. Don't run both, or the sound plays twice.
+The three LEDs stand in for a 12V spotlight in the final build. The elf kicks while a relay holds down its *try me* button. Mac audio playback is an optional test of the MQTT cues.
 
 ## Hardware
 
@@ -127,7 +127,7 @@ The relay is closed only in `SHOW`. Entering any other state opens it, and so do
 |---|---|---|---|
 | `LEAD_MS` | `lead_ms` | 500 | Light comes on this long before the legs and sound start |
 | `SHOW_MS` | `show_ms` | 14340 | Legs and sound duration. **Must match the sound file's length.** |
-| `AUDIO_LAG_MS` | `audio_lag_ms` | 40 | Delay from sending `play` to sound coming out of the Mac. The cue is sent this much early. |
+| `AUDIO_LAG_MS` | `audio_lag_ms` | 40 | How early the main board cues the DFPlayer and publishes `play` before the legs start. |
 | `COOLDOWN_MS` | `cooldown_ms` | 5000 | Motion ignored after a show |
 | `AUDIO_VOLUME` | `volume` | 30 | DFPlayer volume, 0–30. The only key that can change during a show. |
 | `KICK_MS` | `kick_ms` | 5000 | During the show, the button is held this long before each re-press (500-60000) |
@@ -136,7 +136,7 @@ The relay is closed only in `SHOW`. Entering any other state opens it, and so do
 
 `kick_ms` and `kick_gap_ms` can be changed over MQTT like the other timings (not during a show), for example `{"kick_ms":3000,"kick_gap_ms":250}`; the constants in the sketch are the defaults. The re-press cycle is timed from the moment the legs start, so it doesn't drift, and the last press is simply cut off when the show ends.
 
-**Tuning the sync:** if the sound starts noticeably *after* the legs, raise `audio_lag_ms`; if it starts *before*, lower it. 40 ms was measured with the MacBook's built-in speakers: about 10 ms for MQTT and 4–45 ms for the player to start. **Bluetooth speakers or headphones add roughly 150–250 ms**, so use about 250 with them.
+**Tuning the sync:** if the sound starts noticeably *after* the legs, raise `audio_lag_ms`; if it starts *before*, lower it. For Mac playback tests, 40 ms was measured with the MacBook's built-in speakers: about 10 ms for MQTT and 4–45 ms for the player to start. **Bluetooth speakers or headphones add roughly 150–250 ms**, so use about 250 with them.
 
 If you replace the sound, trim the silence from both ends and set `show_ms` to the new length. `afinfo file.mp3` shows the length, and `kick-player` prints it when it loads.
 
@@ -232,10 +232,10 @@ These are the default topics. The optional MQTT monitor (`make mqtt`) displays e
 
 | Topic | Payload | Listening prop | What happens |
 |---|---|---|---|
-| `elf/audio` | `play` | Mac sound player (`kick-sound.sh`) | Starts the sound file (default `001.mp3`) from the beginning. |
-| `elf/audio` | `stop` | Mac sound player (`kick-sound.sh`) | Stops playback and rewinds. Stopping a track early skips its `elf/intro/end` cue. |
 | `elf/audio` | `stop` | Raspberry Pi projector (`projector-santa.sh`) | At show end, including an early stop, fades from the idle loop into a random Santa video, then back to the loop. Ignores cues while a Santa video plays. |
-| `elf/intro/end` | `end` | Mac projector (`projector.sh`) | When the Mac sound file finishes naturally, plays a random Santa video, then returns to black. |
+| `elf/audio` | `play` | Mac sound player (test only) | Starts the sound file (default `001.mp3`) from the beginning. |
+| `elf/audio` | `stop` | Mac sound player (test only) | Stops playback and rewinds. Stopping a track early skips its `elf/intro/end` cue. |
+| `elf/intro/end` | `end` | Mac projector (`projector.sh`) | When the Mac test player finishes its track naturally, plays a random Santa video, then returns to black. |
 | `elf/light/set` | `ON` | Main board | Starts a manual show with spotlight, sound and legs, even during warm-up or with motion disabled. Ignores the command if a show is running. |
 | `elf/light/set` | `OFF` | Main board | Ends a running show, turns off the spotlight, stops the legs and sound, sends `elf/audio` `stop`, and enters cooldown. |
 | `elf/mode/set` | `AUTO` / `OFF` | Main board | Enables / disables motion-triggered shows. A running show finishes normally. |
@@ -280,9 +280,9 @@ mosquitto_pub -h 192.168.1.10 -t elf/cmd -m PING
 
 Add `-u <user> -P <password>` if the broker has a login.
 
-### Sound on a Mac
+### Test audio cues on a Mac
 
-`kick-sound.sh` plays `001.mp3` on the Mac in sync with the show:
+During testing, run `kick-sound.sh` to hear the MQTT audio cues as playback of `001.mp3` on the Mac. Leave the script off during the live show to avoid doubling the DFPlayer audio.
 
 ```sh
 ./kick-sound.sh      # Ctrl+C (or kill) to stop
