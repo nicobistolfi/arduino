@@ -226,47 +226,41 @@ Serial output on a good connection:
 [2.398s] MQTT connected
 ```
 
-### Telemetry (elf publishes)
+### MQTT events and prop actions
 
-| Topic | Payload | Retained | When |
+These are the default topics. The optional MQTT monitor (`make mqtt`) displays every message on `elf/#`. Rows marked **Monitor only** have no prop listening in this project. The main board drives the spotlight and DFPlayer locally and commands the legs over ESP-NOW.
+
+| Topic | Payload | Listening prop | What happens |
 |---|---|---|---|
-| `elf/status` | `online` / `offline` | yes | `online` on connect. `offline` is sent by the broker automatically if elf drops off (last will), or by elf before a `RESTART` |
-| `elf/state` | `WARMUP` `IDLE` `LEAD_IN` `SHOW` `COOLDOWN` | yes | Every state change |
-| `elf/light` | `ON` / `OFF` | yes | When a show starts, and when it ends |
-| `elf/audio` | `play` / `stop` | no | Sound cues for `kick-sound.sh`: `play` just before the legs start, `stop` when the show ends. Sent at QoS 0 and immediately, not queued, because the timing matters. |
-| `elf/motion` | `1` / `0` | yes | Every PIR change |
-| `elf/mode` | `AUTO` / `OFF` | yes | On connect and when the mode changes |
-| `elf/config` | `{"lead_ms":700,"show_ms":14340,"audio_lag_ms":40,"cooldown_ms":5000,"volume":25}` | yes | On connect and when the config changes |
-| `elf/info` | `{"ip":"…","rssi":-58,"client_id":"…","uptime_s":3}` | yes | On connect |
-| `elf/kick` | `motion` / `manual` / `serial test` | no | When the legs start kicking (once per show), or on a `k` test press |
-| `elf/legs/status` | `online` / `offline` | yes | Legs board heard from within the last 5 s (it reports once a second) |
-| `elf/legs/state` | `IDLE` / `KICKING` | yes | The legs board's state, as it reports it |
-| `elf/legs/rssi` | dBm, e.g. `-52` | yes | Signal of the legs board's frames, at most every 30 s |
-| `elf/pong` | `{"uptime_s":…,"rssi":…,"state":"…"}` | no | In reply to `PING` |
+| `elf/audio` | `play` | Mac sound player (`kick-sound.sh`) | Starts the sound file (default `001.mp3`) from the beginning. |
+| `elf/audio` | `stop` | Mac sound player (`kick-sound.sh`) | Stops playback and rewinds. Stopping a track early skips its `elf/intro/end` cue. |
+| `elf/audio` | `stop` | Raspberry Pi projector (`projector-santa.sh`) | At show end, including an early stop, fades from the idle loop into a random Santa video, then back to the loop. Ignores cues while a Santa video plays. |
+| `elf/intro/end` | `end` | Mac projector (`projector.sh`) | When the Mac sound file finishes naturally, plays a random Santa video, then returns to black. |
+| `elf/light/set` | `ON` | Main board | Starts a manual show with spotlight, sound and legs, even during warm-up or with motion disabled. Ignores the command if a show is running. |
+| `elf/light/set` | `OFF` | Main board | Ends a running show, turns off the spotlight, stops the legs and sound, sends `elf/audio` `stop`, and enters cooldown. |
+| `elf/mode/set` | `AUTO` / `OFF` | Main board | Enables / disables motion-triggered shows. A running show finishes normally. |
+| `elf/config/set` | JSON object, e.g. `{"volume":20}` | Main board | Applies valid volume changes immediately and accepts timing changes between shows. See [Timings](#timings) for all keys. |
+| `elf/cmd` | `PING` | Main board | Replies on `elf/pong` with uptime, WiFi signal strength and show state. |
+| `elf/cmd` | `PING_LEGS` | Main board | Pings the legs over ESP-NOW for a fresh status report. |
+| `elf/cmd` | `RESTART` | Main board | Shuts down the outputs, sends `elf/audio` `stop` if a show is running, publishes `offline`, and reboots. |
+| `elf/kick` | `motion` / `manual` / `test` / `preview` / `serial test` | Monitor only | Reports why the main board requested a kick. The serial `k` command produces `serial test` for a single press. |
+| `elf/status` | `online` / `offline` | Monitor only | Reports the main board’s MQTT availability. The broker publishes `offline` if the connection drops unexpectedly. |
+| `elf/state` | `WARMUP` / `IDLE` / `LEAD_IN` / `SHOW` / `COOLDOWN` | Monitor only | Reports the current phase of the show controller. |
+| `elf/light` | `ON` / `OFF` | Monitor only | Reports whether the show light is on. |
+| `elf/motion` | `1` / `0` | Monitor only | Reports the raw PIR output, high / low. |
+| `elf/mode` | `AUTO` / `OFF` | Monitor only | Reports whether motion can start a show. |
+| `elf/config` | JSON object | Monitor only | Reports the current timing settings and DFPlayer volume. |
+| `elf/info` | JSON with `ip`, `rssi`, `client_id`, `uptime_s` | Monitor only | Reports the main board’s network details on connection. |
+| `elf/legs/status` | `online` / `offline` | Monitor only | Reports whether the main board has heard from the legs in the last five seconds. |
+| `elf/legs/state` | `IDLE` / `KICKING` | Monitor only | Reports the last state received from the legs. |
+| `elf/legs/rssi` | Signal strength in dBm, e.g. `-52` | Monitor only | Reports the strength of the legs’ ESP-NOW signal at the main board. |
+| `elf/pong` | JSON with `uptime_s`, `rssi`, `state` | Monitor only | Returns the main board’s snapshot to whoever sent `PING`. |
 
-Every retained topic is republished on each connect, so a new subscriber always sees the current values.
+The main board sends audio cues immediately at QoS 0. It retains the status topics from `elf/status` through `elf/legs/rssi` in the table and refreshes available values when it reconnects. Audio cues, kick reports, pongs and the Mac’s intro-end cue are transient.
 
-`kick-sound.sh` on the Mac also publishes one topic:
+For timing updates, the main board accepts `lead_ms` from 0–5000, `show_ms` from 1000–600000, `cooldown_ms` from 0–600000, and both lag values from 0 through `lead_ms`. The [timings table](#timings) lists the kick and volume ranges. An out-of-range value rejects the whole update.
 
-| Topic | Payload | Retained | When |
-|---|---|---|---|
-| `elf/intro/end` | `end` | no | When `001.mp3` has played to its end, about 15 s into the show. Not sent if the show is cut short and the sound is stopped. |
-
-### Commands (elf subscribes)
-
-| Topic | Payload | Effect |
-|---|---|---|
-| `elf/light/set` | `ON` | Start a full show now. This works in any state, even in mode `OFF` or during warm-up, and is ignored if a show is already running. |
-| `elf/light/set` | `OFF` | Cut a running show short. Light off, legs stop and the sound stops, together. Then the normal cooldown. |
-| `elf/mode/set` | `AUTO` / `OFF` | `OFF` stops motion from starting shows, and `AUTO` turns it back on. A show that's already running finishes. |
-| `elf/config/set` | `{"lead_ms":700,"show_ms":14340,"audio_lag_ms":40,"cooldown_ms":5000,"volume":25}` | Change the timings and volume (see [Timings](#timings)). Any subset of the keys works. Limits: `lead_ms` 0–5000, `show_ms` 1000–600000, `audio_lag_ms` 0–`lead_ms`, `cooldown_ms` 0–600000, `volume` 0–30. Invalid values are rejected, and nothing changes. Timing changes are also ignored while a show is running, so a show can never fall out of sync with its sound. `volume` applies right away, even during a show. |
-| `elf/cmd` | `PING` | Reply on `elf/pong` |
-| `elf/cmd` | `PING_LEGS` | Ping the legs board; the result goes to the serial log, and `elf/legs/*` update |
-| `elf/cmd` | `RESTART` | Publish `offline` and reboot |
-
-Payloads are case-insensitive. Each received message is logged to serial, and anything invalid is logged and ignored.
-
-Publish `mode/set` and `config/set` with **retain** (`-r`) to keep them across reboots, since elf receives retained messages again each time it connects. The broker keeps only the *last* retained message on a topic, so put every setting you want kept in one `config/set` message, for example `{"volume":30,"audio_lag_ms":60}`. Don't retain `light/set` or `cmd`. Elf ignores retained copies of those, so a retained `RESTART` can't cause a reboot loop.
+Text commands to the main board are case-insensitive. Publish `elf/light/set` and `elf/cmd` without retain because the board ignores retained copies of those commands. Retain `elf/mode/set` or `elf/config/set` to restore settings on reconnect. The broker keeps only the latest payload per topic, so include every setting you want to restore in one config message, for example `{"volume":30,"audio_lag_ms":60}`.
 
 ### Try it
 
