@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Plays 001.mp3 on this Mac in sync with the elf show, driven over MQTT (topic elf/audio).
+# Test only. Run this on a Mac to check the elf/audio MQTT cues using 001.mp3.
+# Leave it off during the live show. The DFPlayer Mini provides the kick sound.
 #
 # The ESP32 runs the show's clock and publishes "play" on elf/audio just early enough that the
-# sound starts when the legs start kicking, and "stop" if a show is cut short. This script
+# sound starts when the legs start kicking, and "stop" when the show ends or is cut short. This script
 # pipes those messages into kick-player, a tiny Swift program that keeps the sound preloaded,
 # so playback starts within a few milliseconds (launching afplay per sound takes 300-800 ms).
 # When the sound plays to its end, the script publishes "end" on elf/intro/end (not when a
