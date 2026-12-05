@@ -2,7 +2,7 @@
 
 A motion-triggered show. When the HC-SR501 PIR sensor detects motion, a 12V LED spotlight (switched by an IRLB8721 MOSFET on GPIO26) turns on. 0.5 seconds later, an elf animatronic starts kicking and a sound starts playing on a Mac. When the sound ends, the legs stop and the light goes off at the same moment. Then motion is ignored for a 5-second cooldown. Every step prints to the serial monitor at 115200 baud with a timestamp.
 
-Runs on an **ESP32 Dev Module** (30-pin, CP2102 USB). It was first built on an ELEGOO UNO R3.
+Runs on **two ESP32 Dev Modules** (30-pin, CP2102 USB) linked by ESP-NOW: this **main board** (initiator: PIR, spotlight, sound, MQTT, the show clock) and the **legs board** in [`../elf-legs`](../elf-legs/README.md) (responder: the relay that makes the elf kick). See [Two-board setup](#two-board-setup). It was first built on an ELEGOO UNO R3.
 
 The three LEDs stand in for a 12V spotlight in the final build. The elf kicks while a relay holds down its *try me* button. The sound plays on a DFPlayer Mini with its own speaker, and/or on a Mac through `kick-sound.sh`, cued over MQTT. Don't run both, or the sound plays twice.
 
@@ -17,7 +17,7 @@ From the [ELEGOO UNO R3 Most Complete Starter Kit](https://www.elegoo.com/):
 - PN2222 transistor
 - Resistors: 1 kΩ, 10 kΩ, 3 × 330 Ω
 - 3 LEDs
-- Second PN2222 and a 5V relay (for the elf)
+- A second ESP32 for the legs, with its own PN2222, 5V relay and USB supply (see [`../elf-legs`](../elf-legs/README.md))
 - Elf animatronic with a momentary *try me* button
 - DFPlayer Mini (MP3-TF-16P V3.0 clone), a microSD card (FAT32) and a small speaker (3 W max)
 - Breadboard and jumper wires
@@ -48,12 +48,9 @@ The ESP32 has no barrel jack, and its `VIN` pin only carries about 5V from USB, 
 
 In the final build, a 12V supply replaces the 9V LED supply, and its (−) joins the same GND rail.
 
-**Elf relay**
+**Elf relay (moved to the legs board)**
 
-- `GPIO25` (D25) drives a second PN2222, which switches a 5V relay. `HIGH` closes the relay.
-- The relay's contacts are wired in parallel with the elf's *try me* button. Closing the relay is the same as pressing the button. The toy runs one routine per press and stops on its own even if the button stays held, so during a show the relay re-presses it every 5 s (see the show timeline below).
-- GPIO25 is the ESP32 equivalent of D7 in the UNO version. Never use GPIO6–11 on the ESP32: they're connected to the flash chip.
-- A bare relay coil needs a flyback diode across it (for example a 1N4007, stripe toward 5V), or switching it off can damage the transistor. Relay *modules* usually have one built in. A 10 kΩ resistor from the transistor's base to GND keeps the relay open while the ESP32 boots.
+The relay across the elf's *try me* button is no longer on this board. It lives on the legs ESP32 (`GPIO25` there), which this board commands over ESP-NOW. Wiring and the kick cycle are in [`../elf-legs/README.md`](../elf-legs/README.md). `GPIO25` is free here.
 
 **DFPlayer Mini**
 
@@ -82,12 +79,13 @@ Every show runs on one clock, starting when the light begins to turn on (t = 0):
 
 ```
 t = 0                        spotlight turns on (LEAD_MS = 0.5 s before the legs)
+t = 0.7 s − LEGS_LAG_MS      START sent over ESP-NOW to the legs board (it closes its relay at 0.7 s)
 t = 0.7 s − AUDIO_LAG_MS     "play" sent on elf/audio, and the show's track started on the DFPlayer,
                              so the sound starts at t = 0.7 s
-t = 0.7 s                    relay closes and holds the elf's button: legs start kicking, sound starts
-every KICK_MS (5 s) after    relay lets go for KICK_GAP_MS (100 ms) and presses again, restarting the
-                             toy's kick routine before it stops on its own (barely noticeable)
-t = 0.7 s + SHOW_MS          relay opens and light goes off: legs, light and sound all end together
+t = 0.7 s                    legs board's relay closes and holds the elf's button: legs start kicking, sound starts
+every KICK_MS (5 s) after    the legs board lets go for KICK_GAP_MS (100 ms) and presses again (it runs this
+                             cycle itself), restarting the toy's kick routine before it stops on its own
+t = 0.7 s + SHOW_MS          STOP sent to the legs, light goes off: legs, light and sound all end together
    (or: when the DFPlayer track ends)
 ```
 
@@ -134,6 +132,7 @@ The relay is closed only in `SHOW`. Entering any other state opens it, and so do
 | `AUDIO_VOLUME` | `volume` | 30 | DFPlayer volume, 0–30. The only key that can change during a show. |
 | `KICK_MS` | `kick_ms` | 5000 | During the show, the button is held this long before each re-press (500-60000) |
 | `KICK_GAP_MS` | `kick_gap_ms` | 100 | How long the button is let go between presses (20-2000) |
+| `LEGS_LAG_MS` | `legs_lag_ms` | 5 | START is sent to the legs board this much early (0–`lead_ms`) to cover the ESP-NOW delay |
 
 `kick_ms` and `kick_gap_ms` can be changed over MQTT like the other timings (not during a show), for example `{"kick_ms":3000,"kick_gap_ms":250}`; the constants in the sketch are the defaults. The re-press cycle is timed from the moment the legs start, so it doesn't drift, and the last press is simply cut off when the show ends.
 
@@ -171,7 +170,8 @@ Type a letter in the serial monitor and press Enter:
 |---|---|
 | `t` | Starts a full show right away (light, legs, sound), without the PIR. Its sequence is `test` in the track table. Works during the warm-up too, and is ignored while a show is running. |
 | `r` | Turns the motion sensor off, or back on. It's the same as `elf/mode/set OFF` / `AUTO` and updates `elf/mode`. A running show isn't stopped. A retained `elf/mode/set` on the broker overrides it on the next reconnect. |
-| `k` | Fires one short elf press (`ELF_PULSE_MS`, 300 ms), which you'll hear as a relay click. Ignored during the 60-second warm-up. |
+| `k` | Sends one short legs press (`ELF_PULSE_MS`, 300 ms) to the legs board, which you'll hear as a relay click there. Ignored during the 60-second warm-up. |
+| `l` | Pings the legs board and prints whether it is online. |
 
 Publishing `ON` to `elf/light/set` also runs a full show (see below).
 
@@ -180,6 +180,24 @@ If someone is still in front of the sensor when the cooldown ends, a new show st
 The board's on-board blue LED (GPIO2) mirrors the raw PIR output, and `PIR: HIGH` / `PIR: LOW` lines are logged for debugging.
 
 Pins and timings are named constants at the top of `elf.ino`. All timing uses `millis()`, so `loop()` never blocks.
+
+## Two-board setup
+
+```
+ PIR ─┐                                         ┌─ elf-legs (responder)
+      ├─ elf, this board (initiator) ──ESP-NOW──┤   GPIO25 → PN2222 → relay across the
+ spotlight, DFPlayer, WiFi/MQTT                 └─  elf's try-me button; own USB 5V
+```
+
+The main board owns the show: PIR, spotlight, sound and the clock. At `LEAD_MS − LEGS_LAG_MS` it sends **START** `{kick_ms, kick_gap_ms, max_ms}` to the legs board, **STOP** at the end (or on `light/set OFF`), a **HEARTBEAT** every second while kicking, and **PULSE** for the serial `k` test. START and STOP go out three times back to back with the same sequence number; the legs board drops the repeats. The legs board runs the hold / release / re-press cycle by itself from the moment START arrives, so one lost frame never skips a press. Frame layout and helpers are in `elf_link.h`, which `elf-legs/` uses through a symlink.
+
+Failsafes: the legs board lets go of the relay on STOP, after `max_ms`, or if it hears nothing from the main board for 3 s. If the legs board is offline, a show still runs with light and sound, and the log says `legs offline: no kick`.
+
+**Pairing.** Each board prints its MAC at boot (`ESP-NOW: this board's MAC AA:BB:...`) and only talks to the one MAC it's told. Flash the legs board first, copy its MAC into this board's `secrets.h` as `LEGS_MAC`, then copy this board's MAC into `elf-legs/secrets.h` as `MAIN_MAC` and re-flash the legs board.
+
+**WiFi channel.** ESP-NOW uses the radio's current channel, which is the router's. Both boards join the same WiFi network, so they match automatically. If the router changes channel, both boards follow it, but they can briefly lose each other. A router that stays on a fixed channel is the most reliable.
+
+Schematics for both boards are in [`hardware/`](hardware/README.md) (KiCad).
 
 ## WiFi and MQTT
 
@@ -221,6 +239,9 @@ Serial output on a good connection:
 | `elf/config` | `{"lead_ms":700,"show_ms":14340,"audio_lag_ms":40,"cooldown_ms":5000,"volume":25}` | yes | On connect and when the config changes |
 | `elf/info` | `{"ip":"…","rssi":-58,"client_id":"…","uptime_s":3}` | yes | On connect |
 | `elf/kick` | `motion` / `manual` / `serial test` | no | When the legs start kicking (once per show), or on a `k` test press |
+| `elf/legs/status` | `online` / `offline` | yes | Legs board heard from within the last 5 s (it reports once a second) |
+| `elf/legs/state` | `IDLE` / `KICKING` | yes | The legs board's state, as it reports it |
+| `elf/legs/rssi` | dBm, e.g. `-52` | yes | Signal of the legs board's frames, at most every 30 s |
 | `elf/pong` | `{"uptime_s":…,"rssi":…,"state":"…"}` | no | In reply to `PING` |
 
 Every retained topic is republished on each connect, so a new subscriber always sees the current values.
@@ -240,6 +261,7 @@ Every retained topic is republished on each connect, so a new subscriber always 
 | `elf/mode/set` | `AUTO` / `OFF` | `OFF` stops motion from starting shows, and `AUTO` turns it back on. A show that's already running finishes. |
 | `elf/config/set` | `{"lead_ms":700,"show_ms":14340,"audio_lag_ms":40,"cooldown_ms":5000,"volume":25}` | Change the timings and volume (see [Timings](#timings)). Any subset of the keys works. Limits: `lead_ms` 0–5000, `show_ms` 1000–600000, `audio_lag_ms` 0–`lead_ms`, `cooldown_ms` 0–600000, `volume` 0–30. Invalid values are rejected, and nothing changes. Timing changes are also ignored while a show is running, so a show can never fall out of sync with its sound. `volume` applies right away, even during a show. |
 | `elf/cmd` | `PING` | Reply on `elf/pong` |
+| `elf/cmd` | `PING_LEGS` | Ping the legs board; the result goes to the serial log, and `elf/legs/*` update |
 | `elf/cmd` | `RESTART` | Publish `offline` and reboot |
 
 Payloads are case-insensitive. Each received message is logged to serial, and anything invalid is logged and ignored.
@@ -289,6 +311,8 @@ The ESP32 turns off WiFi power saving (`WiFi.setSleep(false)`), because modem sl
 - **`no DFPlayer: show timed by show_ms`** at the start of a show: the player hasn't been found (see the next item). The show runs on the `show_ms` timer, without sound.
 - **`DFPlayer NOT found`:** check that TX and RX are crossed (DFPlayer TX → GPIO16), the 1 kΩ on RX, 5V on VCC, and that a FAT32 card is inserted.
 - **`player error 6: cannot find file`** or **`5: file index out of bound`:** the track number is larger than the number of files on the card.
+- **`legs OFFLINE` / `legs offline: no kick`:** the legs board isn't powered or isn't answering. Check its serial log for its MAC, that both `LEGS_MAC` and `MAIN_MAC` are right, that both boards joined the same WiFi network (the legs log shows `WiFi connected ... channel N`), and that you re-flashed after editing `secrets.h`. `l` on the serial monitor pings it.
+- **`LEGS_MAC is not set`:** `secrets.h` still has the all-zero placeholder.
 - **MQTT never connects:** check `MQTT_HOST` and `MQTT_PORT`, that the broker accepts connections from the network (Mosquitto 2.x only listens on localhost unless configured otherwise), and the username and password.
 
 ## Projector videos
@@ -327,6 +351,6 @@ The board (`esp32:esp32:esp32`) is set in `sketch.yaml`. It needs the ESP32 core
 |---|---|---|
 | DFRobotDFPlayerMini | 1.0.6 | `arduino-cli lib install DFRobotDFPlayerMini@1.0.6` |
 
-WiFi and the MQTT client come with the ESP32 core.
+WiFi, ESP-NOW and the MQTT client come with the ESP32 core.
 
 If the upload stalls at `Connecting...`, hold the board's **BOOT** button until it starts writing.

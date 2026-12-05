@@ -12,3 +12,11 @@ secrets.h
 *.swp
 *.swo
 *~
+
+# KiCad per-user files
+*.kicad_prl
+*-backups/
+fp-info-cache
+
+# KiCad lock files
+*.lck

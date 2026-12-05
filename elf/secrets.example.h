@@ -11,3 +11,7 @@
 #define MQTT_PORT     1883
 #define MQTT_USER     ""
 #define MQTT_PASSWORD ""
+
+// ESP-NOW: MAC address of the legs board (elf-legs), printed at its boot as
+// "ESP-NOW: this board's MAC ...". The main board only talks to this one board.
+#define LEGS_MAC {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}

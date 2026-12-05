@@ -21,6 +21,8 @@ Every project **must** have:
 - **`README.md`**, which covers what the project does, the board and parts used, the wiring, and how to build and run it.
 - **`sketch.yaml`**, which sets the target board, so `arduino-cli compile` and `upload` work without flags.
 
+`elf-legs/` is the second board of the `elf/` project and shares its ESP-NOW protocol (`elf/elf_link.h`, symlinked) with it.
+
 Never commit passwords or API keys. Put them in a `secrets.h` file, which `.gitignore` excludes, and commit a `secrets.example.h` with placeholder values next to it. See `elf/` for an example.
 
 ## One-time setup

@@ -1,0 +1,2 @@
+default_fqbn: esp32:esp32:esp32
+# No extra libraries: WiFi and ESP-NOW come with the ESP32 core. See README.md.
