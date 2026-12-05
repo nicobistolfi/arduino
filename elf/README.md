@@ -228,14 +228,13 @@ Serial output on a good connection:
 
 ### MQTT events and prop actions
 
-These are the default topics. The optional MQTT monitor (`make mqtt`) displays every message on `elf/#`. Rows marked **Monitor only** have no prop listening in this project. The main board drives the spotlight and DFPlayer locally and commands the legs over ESP-NOW.
+These are the default topics. An empty listener cell means no live prop subscribes to that event. The main board drives the spotlight and DFPlayer locally and commands the legs over ESP-NOW.
 
 | Topic | Payload | Listening prop | What happens |
 |---|---|---|---|
 | `elf/audio` | `stop` | Raspberry Pi projector (`projector-santa.sh`) | At show end, including an early stop, fades from the idle loop into a random Santa video, then back to the loop. Ignores cues while a Santa video plays. |
-| `elf/audio` | `play` | Mac sound player (test only) | Starts the sound file (default `001.mp3`) from the beginning. |
-| `elf/audio` | `stop` | Mac sound player (test only) | Stops playback and rewinds. Stopping a track early skips its `elf/intro/end` cue. |
-| `elf/intro/end` | `end` | Mac projector (`projector.sh`) | When the Mac test player finishes its track naturally, plays a random Santa video, then returns to black. |
+| `elf/audio` | `play` | | Signals the start of show audio. |
+| `elf/intro/end` | `end` | | Reports that the intro track finished naturally during a playback test. |
 | `elf/light/set` | `ON` | Main board | Starts a manual show with spotlight, sound and legs, even during warm-up or with motion disabled. Ignores the command if a show is running. |
 | `elf/light/set` | `OFF` | Main board | Ends a running show, turns off the spotlight, stops the legs and sound, sends `elf/audio` `stop`, and enters cooldown. |
 | `elf/mode/set` | `AUTO` / `OFF` | Main board | Enables / disables motion-triggered shows. A running show finishes normally. |
@@ -243,18 +242,18 @@ These are the default topics. The optional MQTT monitor (`make mqtt`) displays e
 | `elf/cmd` | `PING` | Main board | Replies on `elf/pong` with uptime, WiFi signal strength and show state. |
 | `elf/cmd` | `PING_LEGS` | Main board | Pings the legs over ESP-NOW for a fresh status report. |
 | `elf/cmd` | `RESTART` | Main board | Shuts down the outputs, sends `elf/audio` `stop` if a show is running, publishes `offline`, and reboots. |
-| `elf/kick` | `motion` / `manual` / `test` / `preview` / `serial test` | Monitor only | Reports why the main board requested a kick. The serial `k` command produces `serial test` for a single press. |
-| `elf/status` | `online` / `offline` | Monitor only | Reports the main board’s MQTT availability. The broker publishes `offline` if the connection drops unexpectedly. |
-| `elf/state` | `WARMUP` / `IDLE` / `LEAD_IN` / `SHOW` / `COOLDOWN` | Monitor only | Reports the current phase of the show controller. |
-| `elf/light` | `ON` / `OFF` | Monitor only | Reports whether the show light is on. |
-| `elf/motion` | `1` / `0` | Monitor only | Reports the raw PIR output, high / low. |
-| `elf/mode` | `AUTO` / `OFF` | Monitor only | Reports whether motion can start a show. |
-| `elf/config` | JSON object | Monitor only | Reports the current timing settings and DFPlayer volume. |
-| `elf/info` | JSON with `ip`, `rssi`, `client_id`, `uptime_s` | Monitor only | Reports the main board’s network details on connection. |
-| `elf/legs/status` | `online` / `offline` | Monitor only | Reports whether the main board has heard from the legs in the last five seconds. |
-| `elf/legs/state` | `IDLE` / `KICKING` | Monitor only | Reports the last state received from the legs. |
-| `elf/legs/rssi` | Signal strength in dBm, e.g. `-52` | Monitor only | Reports the strength of the legs’ ESP-NOW signal at the main board. |
-| `elf/pong` | JSON with `uptime_s`, `rssi`, `state` | Monitor only | Returns the main board’s snapshot to whoever sent `PING`. |
+| `elf/kick` | `motion` / `manual` / `test` / `preview` / `serial test` | | Reports why the main board requested a kick. The serial `k` command produces `serial test` for a single press. |
+| `elf/status` | `online` / `offline` | | Reports the main board’s MQTT availability. The broker publishes `offline` if the connection drops unexpectedly. |
+| `elf/state` | `WARMUP` / `IDLE` / `LEAD_IN` / `SHOW` / `COOLDOWN` | | Reports the current phase of the show controller. |
+| `elf/light` | `ON` / `OFF` | | Reports whether the show light is on. |
+| `elf/motion` | `1` / `0` | | Reports the raw PIR output, high / low. |
+| `elf/mode` | `AUTO` / `OFF` | | Reports whether motion can start a show. |
+| `elf/config` | JSON object | | Reports the current timing settings and DFPlayer volume. |
+| `elf/info` | JSON with `ip`, `rssi`, `client_id`, `uptime_s` | | Reports the main board’s network details on connection. |
+| `elf/legs/status` | `online` / `offline` | | Reports whether the main board has heard from the legs in the last five seconds. |
+| `elf/legs/state` | `IDLE` / `KICKING` | | Reports the last state received from the legs. |
+| `elf/legs/rssi` | Signal strength in dBm, e.g. `-52` | | Reports the strength of the legs’ ESP-NOW signal at the main board. |
+| `elf/pong` | JSON with `uptime_s`, `rssi`, `state` | | Returns the main board’s snapshot to whoever sent `PING`. |
 
 The main board sends audio cues immediately at QoS 0. It retains the status topics from `elf/status` through `elf/legs/rssi` in the table and refreshes available values when it reconnects. Audio cues, kick reports, pongs and the Mac’s intro-end cue are transient.
 
