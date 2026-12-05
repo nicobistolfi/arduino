@@ -326,7 +326,7 @@ git clone git@github.com:nicobistolfi/arduino.git   # or, in an existing clone: 
 
 | File | Used for |
 |---|---|
-| `projector/santa-001.mp4` | Santa video played after the elf's audio ends (`santa-*.mp4` are picked at random) |
+| `projector/santa-001.mp4` | Santa video played when the show ends: `projector-santa.sh` reacts to the `stop` message on `elf/audio` (`santa-*.mp4` are picked at random) |
 | `projector/loop.mp4` | Idle loop for the projector |
 | `projector/loop-30s.mp4` | 30 s idle loop, played on repeat by `projector-santa.sh` |
 | `projector/loop-fade.mp4` | Idle loop variant with faded ends |

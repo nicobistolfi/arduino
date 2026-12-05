@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Raspberry Pi ("santa") version of projector.sh. Runs ON the Pi, which is wired straight to the
 # projector over HDMI and plays both the video and its audio. Plays a random santa-*.mp4 each
-# time a message arrives on the elf/intro/end MQTT topic (published by kick-sound.sh), never the
-# same one twice in a row, and ignores triggers that arrive while a video is playing.
+# time the elf's show ends: the ESP32 publishes "stop" on elf/audio at the end of every show (and
+# when one is cut short). Never the same video twice in a row, and it ignores triggers that
+# arrive while a video is playing. It doesn't depend on kick-sound.sh or the Mac.
 #
 # The rest of the time it plays loop-30s.mp4 on repeat. A trigger fades the loop out (150 ms)
 # and fades the santa video in (150 ms); when the santa video ends it fades out and the loop
@@ -10,7 +11,8 @@
 # The playing and fading is done by projector-santa.py, which drives mpv.
 #
 # Broker settings come from ../secrets.h (MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD), or
-# from environment variables of the same name; TOPIC overrides the topic.
+# from environment variables of the same name; TOPIC and TRIGGER_PAYLOAD override what it
+# listens for (default: payload "stop" on elf/audio).
 #
 # Usage:  ./projector-santa.sh        (Ctrl+C to stop)
 #         ./projector-santa.sh --now  (also play a video right away, to test)
@@ -22,7 +24,8 @@ set -euo pipefail
 
 dir="$(cd "$(dirname "$0")" && pwd)"
 secrets="$dir/../secrets.h"
-topic="${TOPIC:-elf/intro/end}"
+topic="${TOPIC:-elf/audio}"
+trigger_payload="${TRIGGER_PAYLOAD:-stop}"
 
 log() { echo "[$(date '+%H:%M:%S')] $*"; }
 
@@ -71,15 +74,18 @@ for _ in $(seq 60); do
   sleep 2
 done
 
-log "Listening on $host:${port:-1883}, topic $topic, ${#videos[@]} video(s)"
+log "Listening on $host:${port:-1883}, topic $topic for \"$trigger_payload\", ${#videos[@]} video(s)"
 # The player exits 0 when the screen is clicked (stop for good) and 2 if the MQTT listener
 # died (retry); anything else is an error.
 while true; do
   # The listener writes into a FIFO the player reads, so we know its pid and can always kill it
   # (a leftover listener would keep the launcher's lock held).
   rm -f "$optdir/trigger"; mkfifo "$optdir/trigger"
-  XDG_CONFIG_HOME="$optdir" mosquitto_sub -h "$host" -p "${port:-1883}" -t "$topic" -q 1 \
-    -i "elf-projector-santa-$$" > "$optdir/trigger" &
+  # Only the trigger payload ("stop") reaches the FIFO: the elf/audio topic also carries "play".
+  # Process substitution keeps $! as mosquitto_sub's own pid, so it can always be killed.
+  XDG_CONFIG_HOME="$optdir" mosquitto_sub -h "$host" -p "${port:-1883}" -t "$topic" -q 1 -R \
+    -i "elf-projector-santa-$$" -F '%p\n' \
+    > >(grep --line-buffered -x -- "$trigger_payload" > "$optdir/trigger") &
   sub_pid=$!
   set +e
   python3 "$dir/projector-santa.py" "$@" "${videos[@]}" < "$optdir/trigger"

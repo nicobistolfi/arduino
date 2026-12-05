@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs on santa (Raspberry Pi) and drives mpv on the projector.
 
-Plays loop-30s.mp4 on repeat. Each line on stdin (an elf/intro/end MQTT message, fed by
+Plays loop-30s.mp4 on repeat. Each line on stdin (an elf/audio "stop" MQTT message, fed by
 projector-santa.sh) switches to a random santa video: the loop fades out (150 ms), the santa
 video fades in (150 ms), and at its end it fades out again and the loop fades in from black.
 Fades are done by stepping mpv's brightness (and volume) over its IPC socket.
