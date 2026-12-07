@@ -31,6 +31,7 @@
 #include "projector_gate.h"
 #include "mqtt_client.h"
 #include "audio.h"  // DFPlayer Mini wrapper; needs the DFRobotDFPlayerMini library (see README.md)
+#include "legs_probe.h"
 #include "elf_link.h"  // ESP-NOW link to the legs board (shared with ../elf-legs)
 
 #if __has_include("secrets.h")
@@ -123,6 +124,11 @@ bool legsKicking = false;          // START sent to the legs board and no STOP y
 bool legsCued = false;             // START already sent for this show
 unsigned long lastHeartbeatAt = 0;
 bool legsLinkUp = false;           // ESP-NOW started and the legs MAC is set
+LegsProbe probe;
+int pongChannel = 0;
+int pongRssi = 0;
+unsigned long probeFailures = 0;
+char lastProbeJson[512] = "{\"result\":\"not_tested\"}";
 bool legsOnline = false;           // a STATUS arrived from the legs board within LEGS_OFFLINE_MS
 unsigned long legsLastSeenAt = 0;
 uint8_t legsState = elflink::LEGS_IDLE;  // as reported by the legs board
@@ -147,7 +153,7 @@ struct MqttMessage {
   bool tooLong;
 };
 // A frame from the legs board, handed from the WiFi task to loop().
-struct LegsMessage { elflink::Frame frame; int rssi; };
+struct LegsMessage { elflink::Frame frame; int rssi; uint32_t receivedAt; };
 QueueHandle_t legsInbox = nullptr;
 
 esp_mqtt_client_handle_t mqtt = nullptr;
@@ -241,6 +247,7 @@ void publishSnapshot() {
   publishConfig();
   publishInfo();
   publishLegs();
+  publish(TOPIC("legs/probe"), lastProbeJson, true);
 }
 
 // ---------------------------------------------------------------- state machine
@@ -371,19 +378,47 @@ void updateLegsHeartbeat() {
 
 // Frames from the legs board arrive on the WiFi task; they're queued here and handled in loop().
 void onLegsFrame(const elflink::Frame& frame, int rssi) {
-  LegsMessage msg = { frame, rssi };
+  LegsMessage msg = { frame, rssi, millis() };
   xQueueSend(legsInbox, &msg, 0);  // drop if the queue is full
 }
 
-const char* legsStatusText() {
-  static char text[96];
-  if (!legsLinkUp) return "legs: link not set up (LEGS_MAC is 00:00:00:00:00:00 or ESP-NOW failed)";
-  if (!legsOnline) return "legs: OFFLINE (no status from the legs board)";
-  snprintf(text, sizeof(text), "legs: online, %s, signal %d dBm", elflink::legsStateName(legsState), legsRssi);
-  return text;
+void finishLegsProbe(const char* result, bool verified, uint32_t now, esp_err_t error) {
+  probe.finish(verified, now);
+  probeFailures = verified ? 0 : probeFailures + 1;
+  snprintf(lastProbeJson, sizeof(lastProbeJson),
+           "{\"id\":%lu,\"result\":\"%s\",\"verified\":%s,\"elapsed_ms\":%lu,"
+           "\"main_uptime_ms\":%lu,\"main_channel\":%d,\"pong_channel\":%d,\"pong_rssi_dbm\":%d,"
+           "\"status_seen\":%s,\"consecutive_failures\":%lu,\"error\":\"%s\",\"peer_mac\":\"%02X:%02X:%02X:%02X:%02X:%02X\"}",
+           (unsigned long)probe.id, result, verified ? "true" : "false", (unsigned long)probe.elapsed,
+           (unsigned long)now, WiFi.channel(), pongChannel, pongRssi, legsOnline ? "true" : "false",
+           probeFailures, esp_err_to_name(error),
+           legsMac[0], legsMac[1], legsMac[2], legsMac[3], legsMac[4], legsMac[5]);
+  logLine(lastProbeJson);
+  publish(TOPIC("legs/probe"), lastProbeJson, true);
+}
+
+void startLegsProbe() {
+  if (probe.pending) return;  // concurrent requests share the upcoming result
+  probe.start(millis());
+  pongChannel = pongRssi = 0;
+  if (!legsLinkUp) {
+    esp_err_t err = elflink::begin(legsMac, onLegsFrame, true);
+    if (err != ESP_OK) {
+      finishLegsProbe("peer_setup_failed", false, millis(), err);
+      return;
+    }
+    legsLinkUp = true;
+  }
+  esp_err_t err = elflink::send(elflink::PING, 0, probe.id);
+  if (err != ESP_OK) finishLegsProbe("send_rejected", false, millis(), err);
 }
 
 void handleLegsFrame(const LegsMessage& msg) {
+  if (msg.frame.type == elflink::PONG && probe.accepts(msg.frame.a, msg.receivedAt)) {
+    pongChannel = msg.frame.b;
+    pongRssi = msg.rssi;
+    finishLegsProbe("verified", true, msg.receivedAt, ESP_OK);
+  }
   if (msg.frame.type != elflink::STATUS) return;
   legsLastSeenAt = millis();
   legsRssi = msg.rssi;
@@ -411,17 +446,24 @@ void updateLegs() {
   }
   if (legsOnline && millis() - legsLastSeenAt >= LEGS_OFFLINE_MS) {
     legsOnline = false;
+    probe.verified = false;
+    probe.attempted = false;  // schedule an immediate recheck
     logLine("legs OFFLINE (no status for 5 s)");
     publishLegs();
   }
   updateLegsHeartbeat();
+  uint32_t now = millis();
+  if (probe.pending && now - probe.started >= LegsProbe::timeoutMs) {
+    finishLegsProbe(elflink::probeTimeout(probe.id), false, now, ESP_OK);
+  }
+  if (probe.due(now)) startLegsProbe();
 }
 
 void handleModeCommand(const char* payload);
 
 // Serial test commands (type the letter, then Enter):
 //   k  fires one short legs press (over ESP-NOW) without the PIR
-//   l  prints whether the legs board is online
+//   l  requests a round-trip link probe; the result prints when it completes
 //   r  turns the motion sensor on/off: same as elf/mode/set AUTO / OFF (a running show isn't stopped)
 //   p  5 s test:  light on, elf kicking and the track playing, then all stop (no PIR needed)
 //   d  DFPlayer serial diagnostic: sends one query and prints what comes back (also: jumper GPIO17 to GPIO16 for a loopback test)
@@ -448,8 +490,7 @@ void handleSerialInput() {
     } else if (c == 'd' || c == 'D') {
       audio::diagnose();
     } else if (c == 'l' || c == 'L') {
-      elflink::send(elflink::PING);  // the legs board answers with a STATUS right away
-      logLine(legsStatusText());
+      startLegsProbe();
     } else if (c == 'a' || c == 'A') {
       logLine(audio::statusText());
     } else if (c == 't' || c == 'T') {
@@ -629,8 +670,7 @@ void handleCmd(const char* payload) {
              millis() / 1000, WiFi.RSSI(), STATE_NAMES[state]);
     publish(TOPIC("pong"), json, false);
   } else if (strcasecmp(payload, "PING_LEGS") == 0) {
-    elflink::send(elflink::PING);
-    logLine(legsStatusText());
+    startLegsProbe();
   } else if (strcasecmp(payload, "RESTART") == 0) {
     logLine("restarting");
     releaseElf();  // STOP to the legs (they'd also let go on their own after 3 s)
@@ -757,8 +797,8 @@ void setup() {
   printTimestamp();
   Serial.printf("ESP-NOW: this board's MAC %s (put it in elf-legs/secrets.h as MAIN_MAC)\n", WiFi.macAddress().c_str());
   if (!elflink::macIsSet(legsMac)) logLine("LEGS_MAC is not set in secrets.h: no legs until it is");
-  legsLinkUp = elflink::begin(legsMac, onLegsFrame);
-  if (!legsLinkUp) logLine("ESP-NOW link to the legs board NOT started");
+  probe.id = esp_random();
+  startLegsProbe();
 
   enterState(WARMUP);
 }

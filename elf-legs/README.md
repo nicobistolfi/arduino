@@ -33,9 +33,9 @@ The relay contacts are isolated from the coil, so the toy's button circuit share
 | `START {kick_ms, kick_gap_ms, max_ms}` | Starts kicking: relay held `kick_ms`, released `kick_gap_ms`, repeat. The cycle is timed from the frame's arrival and runs here, so a lost frame never drops a press. |
 | `STOP` | Releases the relay. |
 | `PULSE {ms}` | One short press (the main board's serial `k` test). Ignored while kicking. |
-| `HEARTBEAT` / `PING` | Keep-alive / answer with a status now. |
+| `HEARTBEAT` / `PING` | Show watchdog keep-alive / echo the probe token in a PONG. |
 
-It sends `STATUS` (`IDLE` or `KICKING`, uptime) once a second and after every change. The relay always opens on `STOP`, after `max_ms`, or after 3 s without any frame from the main board. The on-board blue LED mirrors the relay. Every step is logged at 115200 baud with a timestamp:
+It sends `STATUS` (`IDLE` or `KICKING`, uptime) once a second and after every change. The relay always opens on `STOP`, after `max_ms`, or after 3 s without a show heartbeat. The on-board blue LED mirrors the relay. Every step is logged at 115200 baud with a timestamp:
 
 ```
 [12.345s] START kick_ms=5000 kick_gap_ms=100 max_ms=122000
@@ -60,7 +60,7 @@ Pairing, in this order:
 1. Flash this board and open the monitor. It prints `ESP-NOW: this board's MAC AA:BB:CC:DD:EE:FF`.
 2. Put that MAC in `../elf/secrets.h` as `LEGS_MAC` and flash the main board.
 3. The main board prints its own MAC at boot. Put it in this board's `secrets.h` as `MAIN_MAC` and re-flash this board.
-4. On the main board's serial monitor, type `l`: it should say `legs: online`. Type `k` to hear the relay click.
+4. On the main board's serial monitor, type `l`: look for a probe result of `verified`. Type `k` to hear the relay click.
 
 ## Build and upload
 
@@ -73,6 +73,6 @@ No extra libraries: WiFi and ESP-NOW come with the ESP32 core. Keep `dtr=off,rts
 
 ## Troubleshooting
 
-- **Nothing happens on `k` or a show:** frames from any MAC other than `MAIN_MAC` are ignored, and the main board only sends to `LEGS_MAC`. Check both. A `MAIN_MAC is not set` line at boot means the placeholder is still there.
+- **Nothing happens on `k` or a show:** frames from any MAC other than `MAIN_MAC` are ignored, and the main board only sends to `LEGS_MAC`. Check both. An `ESP_ERR_INVALID_ARG` setup error can indicate an all-zero peer MAC.
 - **`WiFi disconnected`:** ESP-NOW only works on the main board's channel; check the SSID and password.
 - **Relay clicks but the legs don't move:** check the COM and NO wires on the button pads.

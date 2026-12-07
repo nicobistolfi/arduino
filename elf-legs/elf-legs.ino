@@ -8,7 +8,7 @@
 // and this board answers with STATUS (state + uptime) once a second.
 //
 // The kick cycle runs here from the moment START arrives, so one lost frame never drops a press.
-// Failsafes so the relay can never stay closed: STOP, max_ms elapsed, or no frame from the main board
+// Failsafes so the relay can never stay closed: STOP, max_ms elapsed, or no show heartbeat
 // for HEARTBEAT_TIMEOUT_MS (the main board sends a HEARTBEAT every second while kicking).
 //
 // Board: ESP32 Dev Module (30-pin, CP2102 USB), powered by its own USB 5V supply. See README.md.
@@ -35,7 +35,7 @@ const int RELAY_PIN = 25;  // -> 1k -> PN2222 base (10k to GND); collector -> re
 #endif
 
 // ---- Timings (ms) ----
-const unsigned long HEARTBEAT_TIMEOUT_MS = 3000;  // kicking with no frame from the main board this long: let go
+const unsigned long HEARTBEAT_TIMEOUT_MS = 3000;  // kicking with no show heartbeat this long: let go
 const unsigned long STATUS_EVERY_MS      = 1000;  // STATUS to the main board this often
 const unsigned long MIN_KICK_MS = 100, MAX_KICK_MS = 60000;
 const unsigned long MIN_GAP_MS  = 20,  MAX_GAP_MS  = 2000;
@@ -49,12 +49,14 @@ elflink::LegsState legsState = elflink::LEGS_IDLE;
 bool relayClosed = false;
 unsigned long runStartedAt = 0;      // START arrival: the kick cycle is timed from here
 unsigned long kickMs = 5000, kickGapMs = 100, maxRunMs = 0;
-unsigned long lastFromMainAt = 0;
+unsigned long lastShowHeartbeatAt = 0;
 unsigned long lastStatusAt = 0;
 bool pulsing = false;                // a PULSE press is running
 unsigned long pulseUntil = 0;
 bool haveLastCmd = false;
 uint8_t lastCmdSeq = 0;              // START/STOP/PULSE are sent 3x with the same seq; the repeats are ignored
+bool linkReady = false;
+unsigned long lastSetupAt = 0;
 bool statusDue = false;              // send a STATUS from loop() soon (after a state change or PING)
 
 // Hand-off from the WiFi task (ESP-NOW receive callback) to loop().
@@ -129,7 +131,6 @@ void sendStatus() {
 
 void handleFrame(const elflink::Frame& f) {
   unsigned long now = millis();
-  lastFromMainAt = now;  // any valid frame from the main board counts as a heartbeat
 
   bool isCommand = f.type == elflink::START || f.type == elflink::STOP || f.type == elflink::PULSE;
   if (isCommand) {
@@ -150,6 +151,7 @@ void handleFrame(const elflink::Frame& f) {
       kickGapMs = f.b;
       maxRunMs = min((unsigned long)f.c, MAX_RUN_MS);
       pulsing = false;
+      lastShowHeartbeatAt = now;
       runStartedAt = now;
       legsState = elflink::LEGS_KICKING;
       printTimestamp();
@@ -175,16 +177,31 @@ void handleFrame(const elflink::Frame& f) {
       }
       break;
     case elflink::PING:
-      statusDue = true;
+      if (f.a) elflink::send(elflink::PONG, legsState, f.a, WiFi.channel());
+      else statusDue = true;  // legacy main board
       break;
     case elflink::HEARTBEAT:
-      break;  // lastFromMainAt is already refreshed
+      lastShowHeartbeatAt = now;
+      break;
     default:
       break;
   }
 }
 
 // ---------------------------------------------------------------- main
+
+void setupLink() {
+  lastSetupAt = millis();
+  esp_err_t err = elflink::begin(mainMac, onFrame);
+  linkReady = err == ESP_OK;
+  printTimestamp();
+  if (!linkReady) {
+    Serial.printf("ESP-NOW setup failed: %s (check MAIN_MAC)\n", esp_err_to_name(err));
+    return;
+  }
+  Serial.printf("ESP-NOW ready, listening to main board %02X:%02X:%02X:%02X:%02X:%02X\n",
+                mainMac[0], mainMac[1], mainMac[2], mainMac[3], mainMac[4], mainMac[5]);
+}
 
 void setup() {
   pinMode(RELAY_PIN, OUTPUT);
@@ -207,16 +224,7 @@ void setup() {
   Serial.printf("ESP-NOW: this board's MAC %s (put it in the main board's secrets.h as LEGS_MAC)\n",
                 WiFi.macAddress().c_str());
 
-  if (!elflink::macIsSet(mainMac)) {
-    logLine("MAIN_MAC is not set in secrets.h: all frames will be ignored until it is");
-  }
-  if (!elflink::begin(mainMac, onFrame)) {
-    logLine("ESP-NOW init FAILED (check MAIN_MAC in secrets.h)");
-  } else {
-    printTimestamp();
-    Serial.printf("ESP-NOW ready, listening to main board %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  mainMac[0], mainMac[1], mainMac[2], mainMac[3], mainMac[4], mainMac[5]);
-  }
+  setupLink();
 }
 
 void loop() {
@@ -240,10 +248,11 @@ void loop() {
   }
 
   if (legsState == elflink::LEGS_KICKING) {
+    now = millis();  // handleFrame may have started the run after the loop sampled now
     unsigned long sinceStart = now - runStartedAt;
     if (sinceStart >= maxRunMs) {
       stopKicking("max_ms reached");
-    } else if (now - lastFromMainAt >= HEARTBEAT_TIMEOUT_MS) {
+    } else if (now - lastShowHeartbeatAt >= HEARTBEAT_TIMEOUT_MS) {
       stopKicking("main board went silent");
     } else {
       updateKickCycle(sinceStart);
@@ -254,7 +263,8 @@ void loop() {
     logLine("PULSE -> RELEASED");
   }
 
-  if (statusDue || now - lastStatusAt >= STATUS_EVERY_MS) {
+  if (!linkReady && now - lastSetupAt >= 5000) setupLink();
+  if (linkReady && (statusDue || now - lastStatusAt >= STATUS_EVERY_MS)) {
     sendStatus();
   }
 }

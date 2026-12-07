@@ -171,7 +171,7 @@ Type a letter in the serial monitor and press Enter:
 | `t` | Starts a full show right away (light, legs, sound), without the PIR. Its sequence is `test` in the track table. Works during the warm-up too, and is ignored while a show is running. |
 | `r` | Turns the motion sensor off, or back on. It's the same as `elf/mode/set OFF` / `AUTO` and updates `elf/mode`. A running show isn't stopped. A retained `elf/mode/set` on the broker overrides it on the next reconnect. |
 | `k` | Sends one short legs press (`ELF_PULSE_MS`, 300 ms) to the legs board, which you'll hear as a relay click there. Ignored during the 60-second warm-up. |
-| `l` | Pings the legs board and prints whether it is online. |
+| `l` | Requests a round trip and prints the completed probe result. |
 
 Publishing `ON` to `elf/light/set` also runs a full show (see below).
 
@@ -191,11 +191,11 @@ Pins and timings are named constants at the top of `elf.ino`. All timing uses `m
 
 The main board owns the show: PIR, spotlight, sound and the clock. At `LEAD_MS − LEGS_LAG_MS` it sends **START** `{kick_ms, kick_gap_ms, max_ms}` to the legs board, **STOP** at the end (or on `light/set OFF`), a **HEARTBEAT** every second while kicking, and **PULSE** for the serial `k` test. START and STOP go out three times back to back with the same sequence number; the legs board drops the repeats. The legs board runs the hold / release / re-press cycle by itself from the moment START arrives, so one lost frame never skips a press. Frame layout and helpers are in `elf_link.h`, which `elf-legs/` uses through a symlink.
 
-Failsafes: the legs board lets go of the relay on STOP, after `max_ms`, or if it hears nothing from the main board for 3 s. If the legs board is offline, a show still runs with light and sound, and the log says `legs offline: no kick`.
+Failsafes: the legs board lets go of the relay on STOP, after `max_ms`, or after 3 s without a show heartbeat. If the legs board is offline, a show still runs with light and sound, and the log says `legs offline: no kick`.
 
 **Pairing.** Each board prints its MAC at boot (`ESP-NOW: this board's MAC AA:BB:...`) and only talks to the one MAC it's told. Flash the legs board first, copy its MAC into this board's `secrets.h` as `LEGS_MAC`, then copy this board's MAC into `elf-legs/secrets.h` as `MAIN_MAC` and re-flash the legs board.
 
-**WiFi channel.** ESP-NOW uses the radio's current channel, which is the router's. Both boards join the same WiFi network, so they match automatically. If the router changes channel, both boards follow it, but they can briefly lose each other. A router that stays on a fixed channel is the most reliable.
+**WiFi channel.** ESP-NOW uses the radio's current channel, which is the router's. On a multi-access-point network, check that both boards actually joined the same 2.4 GHz channel. If the router changes channel, both boards follow it, but they can briefly lose each other. A router that stays on a fixed channel is the most reliable.
 
 Schematics for both boards are in [`hardware/`](hardware/README.md) (KiCad).
 
@@ -243,7 +243,7 @@ These are the default topics. An empty listener cell means no live prop subscrib
 | `elf/mode/set` | `AUTO` / `OFF` | Main board | Enables / disables motion-triggered shows. A running show finishes normally. |
 | `elf/config/set` | JSON object, e.g. `{"volume":20}` | Main board | Applies valid volume changes immediately and accepts timing changes between shows. See [Timings](#timings) for all keys. |
 | `elf/cmd` | `PING` | Main board | Replies on `elf/pong` with uptime, WiFi signal strength and show state. |
-| `elf/cmd` | `PING_LEGS` | Main board | Pings the legs over ESP-NOW for a fresh status report. |
+| `elf/cmd` | `PING_LEGS` | Main board | Requests a round trip. Watch `elf/legs/probe` for the completed result. |
 | `elf/cmd` | `RESTART` | Main board | Shuts down the outputs, sends `elf/audio` `stop` if a show is running, publishes `offline`, and reboots. |
 | `elf/kick` | `motion` / `manual` / `test` / `preview` / `serial test` | | Reports why the main board requested a kick. The serial `k` command produces `serial test` for a single press. |
 | `elf/status` | `online` / `offline` | | Reports the main board’s MQTT availability. The broker publishes `offline` if the connection drops unexpectedly. |
@@ -254,9 +254,22 @@ These are the default topics. An empty listener cell means no live prop subscrib
 | `elf/config` | JSON object | | Reports the current timing settings and DFPlayer volume. |
 | `elf/info` | JSON with `ip`, `rssi`, `client_id`, `uptime_s` | | Reports the main board’s network details on connection. |
 | `elf/legs/status` | `online` / `offline` | | Reports whether the main board has heard from the legs in the last five seconds. |
+| `elf/legs/probe` | Retained JSON | | Latest completed round-trip check, republished on MQTT reconnect. |
 | `elf/legs/state` | `IDLE` / `KICKING` | | Reports the last state received from the legs. |
 | `elf/legs/rssi` | Signal strength in dBm, e.g. `-52` | | Reports the strength of the legs’ ESP-NOW signal at the main board. |
 | `elf/pong` | JSON with `uptime_s`, `rssi`, `state` | | Returns the main board’s snapshot to whoever sent `PING`. |
+
+Run `make mqtt MQTT_ARGS="elf/status elf/legs/#"` from `elf/` to watch both controller availability and the legs link. The main board sends a token at startup, retries every 5 s after failure, and rechecks every 10 s after success. Serial `l` or MQTT `PING_LEGS` requests an immediate check. Concurrent requests share the outstanding probe. Each result has a probe ID and main-board uptime. A retained result describes the last check and can outlive the main board's MQTT session.
+
+| Probe result | Interpretation |
+|---|---|
+| `verified` | The configured peer echoed this probe's token within 1.5 s. `elapsed_ms` is round-trip time. |
+| `peer_setup_failed` / `send_rejected` | Check the ESP error name in `error` and the configured `peer_mac`. |
+| `radio_delivery_failed` | The radio reported delivery failure. Check power, channel, address, and range. |
+| `delivered_no_pong` | The radio delivered the probe but no matching reply arrived by the deadline. Check the return path and the legs firmware version. |
+| `delivery_unknown_no_pong` | No matching reply arrived and no delivery callback could be attributed to this probe, e.g. because show traffic overlapped. |
+
+Compare `main_channel` with the legs boot log. A successful reply also supplies `pong_channel` and `pong_rssi_dbm` (both zero when unavailable). `status_seen` reports recent one-way status and `consecutive_failures` resets on verification. Flash the legs first, then the main board, to enable round-trip checks. Older legs firmware still sends periodic status but cannot echo a probe token.
 
 The Pi player owns its MQTT connection and publishes its actual state on reconnect. Clean exit publishes retained `offline`; process failure or connection loss uses a retained `offline` Last Will (15-second keepalive). Install its dependency on the Pi with `sudo apt install mpv python3 python3-paho-mqtt`. The launcher passes broker credentials through the environment and replaces itself with the player, so no surviving launcher can advertise readiness. `--now` uses the same busy/idle transitions as MQTT cues.
 
