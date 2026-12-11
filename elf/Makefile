@@ -4,6 +4,7 @@
 #   make upload         compile and upload only
 #   make monitor        serial monitor (the board's log: PIR, state changes, audio, legs)
 #   make mqtt           live view of every MQTT event on elf/# (broker login read from secrets.h)
+#   make audio-stop     send the stop cue on elf/audio to trigger the Santa projector
 #   make legs-flash     same as flash, for the legs board
 #   make legs-monitor   serial monitor of the legs board
 #   make ports          list serial ports
@@ -31,10 +32,10 @@ LIB_FLAG     := $(if $(wildcard $(DFPLAYER_LIB)/DFRobotDFPlayerMini.h),--library
 
 MONITOR := baudrate=115200,dtr=off,rts=off
 
-.PHONY: help flash upload monitor mqtt legs-flash legs-upload legs-monitor ports check-port check-legs-port check-secrets
+.PHONY: help flash upload monitor mqtt audio-stop legs-flash legs-upload legs-monitor ports check-port check-legs-port check-secrets
 
 help:
-	@sed -n '3,20p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '3,21p' Makefile | sed 's/^# \{0,1\}//'
 
 ports:
 	@arduino-cli board list
@@ -62,6 +63,9 @@ monitor: check-port
 
 mqtt: check-secrets
 	./mqtt-monitor.sh $(MQTT_ARGS)
+
+audio-stop: check-secrets
+	@bash ./audio-stop.sh
 
 # ---- legs board
 

@@ -25,28 +25,8 @@ fi
 topics=("$@")
 [[ ${#topics[@]} -gt 0 ]] || topics=('elf/#')
 
-# Read a #define from secrets.h: quoted string or plain number.
-str_define() { sed -nE "s/^#define[[:space:]]+$1[[:space:]]+\"([^\"]*)\".*/\1/p" "$secrets" | head -n1; }
-num_define() { sed -nE "s/^#define[[:space:]]+$1[[:space:]]+([0-9]+).*/\1/p" "$secrets" | head -n1; }
-
-command -v mosquitto_sub >/dev/null || { echo "mosquitto_sub not found: brew install mosquitto" >&2; exit 1; }
-[[ -f "$secrets" ]] || { echo "Missing $secrets (copy secrets.example.h and fill it in)" >&2; exit 1; }
-
-host="${MQTT_HOST:-$(str_define MQTT_HOST)}"
-port="${MQTT_PORT:-$(num_define MQTT_PORT)}"
-user="${MQTT_USER:-$(str_define MQTT_USER)}"
-pass="${MQTT_PASSWORD:-$(str_define MQTT_PASSWORD)}"
-[[ -n "$host" ]] || { echo "MQTT_HOST not set in $secrets" >&2; exit 1; }
-
-# Private options file for mosquitto_sub (read from $XDG_CONFIG_HOME/mosquitto_sub).
-optdir="$(mktemp -d "${TMPDIR:-/tmp}/elf-monitor.XXXXXX")"
-chmod 700 "$optdir"
-trap 'rm -rf "$optdir"' EXIT
-: > "$optdir/mosquitto_sub"
-chmod 600 "$optdir/mosquitto_sub"
-if [[ -n "$user" ]]; then
-  printf -- '-u %s\n-P %s\n' "$user" "$pass" > "$optdir/mosquitto_sub"
-fi
+mqtt_client=mosquitto_sub
+source "$dir/mqtt-client.sh"
 
 sub_args=(-h "$host" -p "${port:-1883}" -q 1 -i "elf-monitor-$$")
 for t in "${topics[@]}"; do sub_args+=(-t "$t"); done
